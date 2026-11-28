@@ -5,6 +5,7 @@ name: Lint
 # outside a PR is rejected rather than left unlinted. Do not restore this trigger.
 on:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,7 +40,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
-          key: spm-lint-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.resolved') }}
+          key: spm-lint-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
             spm-lint-${{ env.DEVELOPER_DIR }}-
 
@@ -50,4 +51,4 @@ jobs:
           .build/checkouts/Persnicket/bin/ci-lint-setup
 
       - name: Lint (strict)
-        run: xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Sources Tests
+        run: xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Package.swift Sources Tests

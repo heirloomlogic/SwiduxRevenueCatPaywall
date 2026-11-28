@@ -34,6 +34,7 @@ let package = Package(
             dependencies: [
                 "SwiduxRevenueCatPaywall",
                 .product(name: "SwiduxPaywall", package: "Swidux"),
+                .product(name: "RevenueCat", package: "purchases-ios-spm"),
                 .product(name: "RevenueCatUI", package: "purchases-ios-spm"),
             ]
         ),
@@ -49,9 +50,11 @@ let package = Package(
         .testTarget(
             name: "SwiduxRevenueCatPaywallUITests",
             dependencies: [
+                "SwiduxRevenueCatPaywall",
                 "SwiduxRevenueCatPaywallUI",
                 .product(name: "SwiduxPaywall", package: "Swidux"),
                 .product(name: "RevenueCat", package: "purchases-ios-spm"),
+                .product(name: "RevenueCatUI", package: "purchases-ios-spm"),
             ]
         ),
     ]

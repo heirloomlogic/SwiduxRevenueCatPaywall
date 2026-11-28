@@ -17,10 +17,10 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.5.app
 
 jobs:
-  # PRs build the docs with diagnostics escalated so broken symbol links and stale
-  # references fail before merge instead of deploying silently broken pages.
+  # PRs and non-main manual dispatches build the docs with diagnostics escalated so broken
+  # symbol links and stale references fail before merge instead of deploying silently broken pages.
   check:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
     runs-on: macos-26
     # ~3x the observed max (5m13s).
     timeout-minutes: 15
@@ -43,23 +43,26 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
-          key: spm-docs-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.resolved') }}
+          key: spm-docs-check-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
-            spm-docs-${{ env.DEVELOPER_DIR }}-
+            spm-docs-check-${{ env.DEVELOPER_DIR }}-
 
       - name: Build Documentation (strict)
         run: |
+          rm -rf ./docs
           swift package --allow-writing-to-directory ./docs \
             generate-documentation \
             --target SwiduxRevenueCatPaywall \
             --target SwiduxRevenueCatPaywallUI \
             --enable-experimental-combined-documentation \
             --disable-indexing \
+            --transform-for-static-hosting \
+            --hosting-base-path /SwiduxRevenueCatPaywall \
             --warnings-as-errors \
             --output-path ./docs
 
   documentation:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: macos-26
     # Estimated, not measured: this job is skipped on PRs, so no sampled run exists.
     # Sized from the `check` job plus the deploy step. Tighten once a real duration
@@ -75,10 +78,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Safe even though this job deploys: github-pages-deploy-action pushes with
-          # its own `token` input (defaults to github.token) and does not read the
-          # credentials actions/checkout would leave behind. Dropping them keeps the
-          # token out of reach of the DocC plugin and SwiftPM dependencies that run
-          # in the build step below.
+          # its own `token` input and does not read the credentials actions/checkout
+          # would leave behind. Dropping them keeps the token out of reach of the DocC
+          # plugin and SwiftPM dependencies that run in the build step below.
           persist-credentials: false
 
       - name: Enable dev tooling
@@ -88,12 +90,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
-          key: spm-docs-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.resolved') }}
-          restore-keys: |
-            spm-docs-${{ env.DEVELOPER_DIR }}-
+          key: spm-docs-deploy-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
 
       - name: Build Documentation
         run: |
+          rm -rf ./docs
           swift package --allow-writing-to-directory ./docs \
             generate-documentation \
             --target SwiduxRevenueCatPaywall \
@@ -102,10 +103,13 @@ jobs:
             --disable-indexing \
             --transform-for-static-hosting \
             --hosting-base-path /SwiduxRevenueCatPaywall \
+            --warnings-as-errors \
             --output-path ./docs
+          touch ./docs/.nojekyll
 
       - name: Deploy to GitHub Pages
         uses: JamesIves/github-pages-deploy-action@fa24774553152dd7873cd16ebd8d959b010c5445 # v4.9.0
         with:
+          token: ${{ github.token }}
           branch: gh-pages
           folder: docs

@@ -1,12 +1,21 @@
 name: Dependency Floors
 
 on:
+  pull_request:
+    paths:
+      - "Package.swift"
+      - "Scripts/verify-dependency-floors.sh"
+      - ".github/workflows/dependency-floors.yml"
   schedule:
     - cron: "17 13 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: dependency-floors-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Keep this aligned with the package's other CI jobs. A scheduled run reports

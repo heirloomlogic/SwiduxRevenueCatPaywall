@@ -3,9 +3,10 @@
 //  SwiduxRevenueCatPaywall
 //
 
+import Foundation
 import OSLog
 import RevenueCat
-import SwiduxPaywall
+public import SwiduxPaywall
 import Synchronization
 
 private let logger = Logger(
@@ -15,49 +16,58 @@ private let logger = Logger(
 
 /// `PaywallService` conformer backed by RevenueCat's `Purchases.shared`.
 ///
-/// Maps `CustomerInfo.entitlements` to Swidux's `EntitlementSnapshot` by checking the configured
-/// `entitlementID` for `isPro` and the optional `permanentLicenseEntitlementID` for
-/// `hasPermanentLicense`. Forwards `Purchases.shared.customerInfoStream` so the paywall plugin
-/// sees real-time entitlement changes.
+/// Maps `CustomerInfo.entitlements` to Swidux's `EntitlementSnapshot` by checking `entitlementID`
+/// for `isPro` and the optional `permanentLicenseEntitlementID` for `hasPermanentLicense`, and
+/// forwards `Purchases.shared.customerInfoStream` for real-time entitlement updates.
 ///
-/// A response whose entitlement signature fails verification is rejected: reads and restores
-/// throw ``RevenueCatPaywallError/verificationFailed`` and the stream skips that response.
-/// A `ResilientPaywallService` can then use its valid same-account cache as for a failed network
-/// read. Cached RevenueCat responses older than five minutes retain access but use `.cache` or
-/// `.cacheSeed` instead of `.live`, so they cannot renew the decorator's cache age.
+/// Under the default `.informational` verification policy, only `.verified` and
+/// `.verifiedOnDevice` results are accepted; `.failed` and `.notRequested` responses throw
+/// ``RevenueCatPaywallError/verificationFailed`` on reads/restores and are skipped by the stream.
+/// Cached RevenueCat reads older than five minutes retain access but use `.cache` or `.cacheSeed`
+/// so they cannot renew `ResilientPaywallService`'s cache age.
 ///
-/// - Important: Call ``RevenueCatPaywall/configure(apiKey:appUserID:userDefaults:logLevel:entitlementVerification:purchasesAreCompletedBy:storeKitVersion:)`` before using the service. Construction is safe before configuration, but the service does not configure RevenueCat itself.
+/// - Important: Call
+///   ``RevenueCatPaywall/configure(apiKey:appUserID:userDefaults:logLevel:entitlementVerification:)``
+///   before using the service. Construction is safe before configuration, but the service does not
+///   configure RevenueCat itself.
 public struct RevenueCatPaywallService: PaywallService {
     private static let didLogConfigurationFault = Mutex(false)
     static let liveResponseWindow: TimeInterval = 5 * 60
 
+    enum SnapshotFreshness: Equatable, Sendable {
+        case alwaysLive
+        case checkRequestDate(nonLive: EntitlementSnapshot.Source)
+        case alwaysCache
+    }
+
     let entitlementID: String
     let permanentLicenseEntitlementID: String?
     let identityGate: RevenueCatIdentityOperationGate
+    let verificationPolicy: @Sendable () -> RevenueCatPaywall.EntitlementVerification
 
     /// Creates a service that maps RevenueCat entitlements to `EntitlementSnapshot`.
     ///
     /// - Parameters:
-    ///   - entitlementID: RevenueCat entitlement identifier that grants pro access. Surfaces as
-    ///     `EntitlementSnapshot.isPro` when active.
-    ///   - permanentLicenseEntitlementID: Optional secondary identifier for a lifetime / permanent
-    ///     entitlement. Surfaces as `EntitlementSnapshot.hasPermanentLicense` when active. Pass
-    ///     `nil` if the app has no separate lifetime SKU.
-    ///
+    ///   - entitlementID: RevenueCat entitlement identifier that grants pro access
+    ///     (`EntitlementSnapshot.isPro`).
+    ///   - permanentLicenseEntitlementID: Optional secondary identifier for a lifetime entitlement
+    ///     (`EntitlementSnapshot.hasPermanentLicense`). Pass `nil` if the app has no lifetime SKU.
     public init(entitlementID: String, permanentLicenseEntitlementID: String? = nil) {
         self.init(
             entitlementID: entitlementID,
             permanentLicenseEntitlementID: permanentLicenseEntitlementID,
-            identityGate: .shared
+            identityGate: .shared,
+            verificationPolicy: { RevenueCatPaywall.entitlementVerification }
         )
     }
 
-    /// Tests pass a private gate so identity operations in parallel suites cannot interfere. Every
-    /// production path, including the deprecated namespace methods, uses `.shared`.
     init(
         entitlementID: String,
         permanentLicenseEntitlementID: String?,
-        identityGate: RevenueCatIdentityOperationGate
+        identityGate: RevenueCatIdentityOperationGate,
+        verificationPolicy: @escaping @Sendable () -> RevenueCatPaywall.EntitlementVerification = {
+            .informational
+        }
     ) {
         if let problem = Self.entitlementIDProblem(
             entitlementID: entitlementID,
@@ -69,15 +79,16 @@ public struct RevenueCatPaywallService: PaywallService {
         self.entitlementID = entitlementID
         self.permanentLicenseEntitlementID = permanentLicenseEntitlementID
         self.identityGate = identityGate
+        self.verificationPolicy = verificationPolicy
     }
 
     /// Switches RevenueCat to an application user and returns that user's mapped entitlements.
     ///
-    /// Failed signature verification is rejected. Configuring verification as `.disabled` accepts responses without a signature check.
-    ///
     /// - Parameter appUserID: The stable identifier for the signed-in user.
-    /// - Returns: The identity observed after login and the mapped entitlement snapshot returned by RevenueCat.
-    /// - Throws: ``RevenueCatPaywallIdentityError``. Inspect `identityChanged` and `identityAfter` before deciding whether to keep or discard account-scoped state because RevenueCat can change identity before a later request fails.
+    /// - Returns: The identity observed after login and the mapped entitlement snapshot.
+    /// - Throws: ``RevenueCatPaywallIdentityError``. Inspect `identityChanged` and `identityAfter`
+    ///   before keeping or discarding account-scoped state because RevenueCat can change identity
+    ///   before a later request fails.
     @MainActor
     public func logIn(
         appUserID: String
@@ -99,12 +110,13 @@ public struct RevenueCatPaywallService: PaywallService {
 
     /// Switches RevenueCat to an anonymous user and returns that user's mapped entitlements.
     ///
-    /// Failed signature verification is rejected. Configuring verification as `.disabled` accepts responses without a signature check.
+    /// When the current identity is already anonymous, this method skips RevenueCat's logout call
+    /// and maps cached customer info if present (throwing `.verificationFailed` if the cached
+    /// entry fails verification).
     ///
-    /// When the current identity is already anonymous, this method does not call RevenueCat's logout operation. It returns a cached snapshot accepted by the verification policy when one is available; `snapshot` is otherwise `nil`.
-    ///
-    /// - Returns: The identity observed after logout and the mapped entitlement snapshot returned by RevenueCat.
-    /// - Throws: ``RevenueCatPaywallIdentityError``. Inspect `identityChanged` and `identityAfter` before deciding whether to keep or discard account-scoped state because RevenueCat can change identity before a later request fails.
+    /// - Returns: The identity observed after logout and the mapped entitlement snapshot.
+    /// - Throws: ``RevenueCatPaywallIdentityError``. Inspect `identityChanged` and `identityAfter`
+    ///   before keeping or discarding account-scoped state.
     @MainActor
     public func logOut() async throws(RevenueCatPaywallIdentityError)
         -> RevenueCatPaywallIdentityResult
@@ -127,18 +139,19 @@ public struct RevenueCatPaywallService: PaywallService {
 
     /// Fetches the current entitlement snapshot from RevenueCat.
     ///
-    /// Calls `Purchases.shared.customerInfo()` and maps the result against the configured
-    /// entitlement identifiers.
-    ///
-    /// A read that starts while a package login or logout is running waits for it to finish. A result that arrives after another identity operation began, or after the RevenueCat app user ID changed, is discarded.
+    /// Waits for any running package login or logout and discards results if the identity changes
+    /// before the fetch returns.
     ///
     /// - Returns: An `EntitlementSnapshot` reflecting the configured entitlement IDs.
-    /// - Throws: ``RevenueCatPaywallError/notConfigured`` before configuration, ``RevenueCatPaywallError/identityChanged`` when the identity changed during the read, ``RevenueCatPaywallError/verificationFailed`` for a failed signature, or an SDK error.
+    /// - Throws: ``RevenueCatPaywallError/notConfigured``,
+    ///   ``RevenueCatPaywallError/identityChanged``, ``RevenueCatPaywallError/verificationFailed``,
+    ///   `CancellationError`, or an SDK error.
     public func customerInfo() async throws -> EntitlementSnapshot {
         try Self.requireConfiguration()
         let purchases = Purchases.shared
         return try await fencedSnapshot(
             appUserID: { purchases.appUserID },
+            freshness: .checkRequestDate(nonLive: .cache),
             fetch: { try await purchases.customerInfo() }
         )
     }
@@ -146,25 +159,12 @@ public struct RevenueCatPaywallService: PaywallService {
     /// Returns a long-lived stream of entitlement snapshots derived from
     /// `Purchases.shared.customerInfoStream`.
     ///
-    /// Yields a new `EntitlementSnapshot` every time RevenueCat reports a change to the user's
-    /// customer info — purchase, refund, family-share update, sandbox renewal. A failed-verification
-    /// response is skipped. The stream
-    /// finishes when the underlying RevenueCat stream finishes; the paywall plugin's
-    /// `.observeCustomerInfo` effect normally keeps it alive for the duration of the session.
-    ///
-    /// A new stream first yields the customer info RevenueCat last delivered in this process, if
-    /// any, and only when it belongs to the current RevenueCat customer. RevenueCat may not have
-    /// delivered one yet — on a relaunch with a fresh cache it skips the launch fetch — or may
-    /// still hold the previous user's, as after a logout that failed offline. The stream then
-    /// stays silent until the next change. Dispatch `.refreshCustomerInfo` alongside
-    /// `.observeCustomerInfo` to seed the state.
-    ///
-    /// If RevenueCat has not been configured, the stream finishes immediately. Configure RevenueCat, then call this method again to start a live stream.
-    ///
-    /// The stream stays open across package logins and logouts but never forwards a value that could belong to the previous identity. When a package identity operation begins, or the RevenueCat app user ID changes, the stream discards its RevenueCat subscription with anything still buffered in it. Once no identity operation is running, it subscribes again. RevenueCat starts every subscription by replaying the customer info it last sent, which an identity change does not replace, so the stream forwards that first value only when its `originalAppUserId` matches the current app user ID or the `originalAppUserId` of the customer info RevenueCat caches for that ID.
+    /// Buffers only the newest snapshot, skips responses that fail verification, and resubscribes
+    /// across identity changes without forwarding values from the previous identity. Before
+    /// configuration, the stream finishes immediately.
     public func customerInfoStream() -> AsyncStream<EntitlementSnapshot> {
         guard Self.isConfigured else {
-            return AsyncStream { continuation in continuation.finish() }
+            return AsyncStream { $0.finish() }
         }
         let purchases = Purchases.shared
         return Self.mapStream(
@@ -173,24 +173,25 @@ public struct RevenueCatPaywallService: PaywallService {
             cachedCustomerInfo: { purchases.cachedCustomerInfo },
             identityGate: identityGate,
             entitlementID: entitlementID,
-            permanentLicenseEntitlementID: permanentLicenseEntitlementID
+            permanentLicenseEntitlementID: permanentLicenseEntitlementID,
+            verificationPolicy: verificationPolicy
         )
     }
 
-    /// Restores the user's purchases through RevenueCat.
+    /// Restores the user's purchases through RevenueCat's user-initiated `restorePurchases()` flow.
     ///
-    /// Calls RevenueCat's user-initiated `restorePurchases()` flow, which refreshes the App Store receipt before posting its transactions. This is also the correct path when the app owns purchases: `syncPurchases()` is for background migration and cannot recover a subscription that is absent from the device receipt.
+    /// Follows the same identity fencing rules as ``customerInfo()``.
     ///
-    /// A restore follows the same identity rule as ``customerInfo()``: it waits for a running package login or logout, and its result is discarded if the identity changes before it returns.
-    ///
-    /// - Returns: An `EntitlementSnapshot` reflecting any entitlements restored to the account.
-    /// - Throws: ``RevenueCatPaywallError/notConfigured`` before configuration, ``RevenueCatPaywallError/identityChanged`` when the identity changed during the restore, ``RevenueCatPaywallError/verificationFailed`` for a failed signature, or an SDK error.
+    /// - Returns: An `EntitlementSnapshot` reflecting any restored entitlements.
+    /// - Throws: ``RevenueCatPaywallError/notConfigured``,
+    ///   ``RevenueCatPaywallError/identityChanged``, ``RevenueCatPaywallError/verificationFailed``,
+    ///   `CancellationError`, or an SDK error.
     public func restorePurchases() async throws -> EntitlementSnapshot {
         try Self.requireConfiguration()
         let purchases = Purchases.shared
         return try await fencedSnapshot(
             appUserID: { purchases.appUserID },
-            nonLiveSource: .live,
+            freshness: .alwaysLive,
             fetch: { try await purchases.restorePurchases() }
         )
     }
@@ -202,7 +203,15 @@ public struct RevenueCatPaywallService: PaywallService {
         currentIdentity: () -> RevenueCatPaywallIdentity,
         operation: () async throws -> CustomerInfo
     ) async throws(RevenueCatPaywallIdentityError) -> RevenueCatPaywallIdentityResult {
-        await identityGate.acquire()
+        guard await identityGate.acquire() else {
+            let current = currentIdentity()
+            throw RevenueCatPaywallIdentityError(
+                operation: .logIn,
+                reason: .cancelled,
+                identityBefore: current,
+                identityAfter: current
+            )
+        }
         defer { identityGate.release() }
         let identityBefore = currentIdentity()
         return try await performIdentityOperation(
@@ -219,13 +228,30 @@ public struct RevenueCatPaywallService: PaywallService {
         cachedCustomerInfo: () -> CustomerInfo?,
         operation: () async throws -> CustomerInfo
     ) async throws(RevenueCatPaywallIdentityError) -> RevenueCatPaywallIdentityResult {
-        await identityGate.acquire(advancingGeneration: false)
+        guard await identityGate.acquire(advancingGeneration: false) else {
+            let current = currentIdentity()
+            throw RevenueCatPaywallIdentityError(
+                operation: .logOut,
+                reason: .cancelled,
+                identityBefore: current,
+                identityAfter: current
+            )
+        }
         defer { identityGate.release() }
         let identityBefore = currentIdentity()
         guard identityBefore != .anonymous else {
             let cachedSnapshot: EntitlementSnapshot?
             if let info = cachedCustomerInfo() {
-                cachedSnapshot = try? snapshot(from: info, nonLiveSource: .cache)
+                do {
+                    cachedSnapshot = try snapshot(from: info, freshness: .alwaysCache)
+                } catch {
+                    throw RevenueCatPaywallIdentityError(
+                        operation: .logOut,
+                        reason: Self.identityFailureReason(from: error),
+                        identityBefore: .anonymous,
+                        identityAfter: .anonymous
+                    )
+                }
             } else {
                 cachedSnapshot = nil
             }
@@ -244,11 +270,9 @@ public struct RevenueCatPaywallService: PaywallService {
         )
     }
 
-    /// Maps a read or restore, discarding a result that may belong to a different identity than
-    /// the one active when it started.
     func fencedSnapshot(
         appUserID: @escaping @Sendable () -> String,
-        nonLiveSource: EntitlementSnapshot.Source = .cache,
+        freshness: SnapshotFreshness = .checkRequestDate(nonLive: .cache),
         fetch: @Sendable () async throws -> CustomerInfo
     ) async throws -> EntitlementSnapshot {
         guard let fence = await identityGate.idleFence(appUserID: appUserID) else {
@@ -263,7 +287,7 @@ public struct RevenueCatPaywallService: PaywallService {
             throw error
         }
         guard fence.holds else { throw RevenueCatPaywallError.identityChanged }
-        return try snapshot(from: info, nonLiveSource: nonLiveSource)
+        return try snapshot(from: info, freshness: freshness)
     }
 
     @MainActor
@@ -277,10 +301,9 @@ public struct RevenueCatPaywallService: PaywallService {
             let info = try await operation()
             let identityAfter = currentIdentity()
             let identityChanged = identityBefore != identityAfter
-            let snapshot = try snapshot(
-                from: info,
-                nonLiveSource: identityChanged ? .live : .cache
-            )
+            let freshness: SnapshotFreshness =
+                identityChanged ? .alwaysLive : .checkRequestDate(nonLive: .cache)
+            let snapshot = try snapshot(from: info, freshness: freshness)
             return RevenueCatPaywallIdentityResult(
                 identity: identityAfter,
                 snapshot: snapshot,
@@ -303,6 +326,7 @@ public struct RevenueCatPaywallService: PaywallService {
     static func identityFailureReason(
         from error: any Error
     ) -> RevenueCatPaywallIdentityError.Reason {
+        if error is CancellationError { return .cancelled }
         if error as? RevenueCatPaywallError == .verificationFailed {
             return .verificationFailed
         }
@@ -369,30 +393,28 @@ public struct RevenueCatPaywallService: PaywallService {
     }
 
     func snapshot(
-        from info: CustomerInfo, nonLiveSource: EntitlementSnapshot.Source
+        from info: CustomerInfo,
+        freshness: SnapshotFreshness
     ) throws(RevenueCatPaywallError) -> EntitlementSnapshot {
         try Self.makeSnapshot(
             from: info,
             entitlementID: entitlementID,
             permanentLicenseEntitlementID: permanentLicenseEntitlementID,
-            nonLiveSource: nonLiveSource
+            freshness: freshness,
+            verificationMode: verificationPolicy()
         )
     }
 
-    /// Subscribes to an upstream `CustomerInfo` stream and yields a mapped `EntitlementSnapshot`
-    /// for every value the upstream produces, resubscribing across identity changes as
-    /// ``customerInfoStream()`` describes. Cancelling the consuming task cancels the upstream
-    /// iteration.
-    ///
-    /// Buffers only the newest snapshot: each yield is a complete entitlement state, so a slow
-    /// consumer should see the latest value rather than replay stale intermediate states.
     static func mapStream(
         subscribe: @escaping @Sendable () -> AsyncStream<CustomerInfo>,
         appUserID: @escaping @Sendable () -> String,
         cachedCustomerInfo: @escaping @Sendable () -> CustomerInfo?,
         identityGate: RevenueCatIdentityOperationGate,
         entitlementID: String,
-        permanentLicenseEntitlementID: String?
+        permanentLicenseEntitlementID: String?,
+        verificationPolicy: @escaping @Sendable () -> RevenueCatPaywall.EntitlementVerification = {
+            .informational
+        }
     ) -> AsyncStream<EntitlementSnapshot> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task {
@@ -402,17 +424,12 @@ public struct RevenueCatPaywallService: PaywallService {
                     }
                     guard !Task.isCancelled else { break }
                     var isFirstValue = true
-                    // Leaving this loop releases the upstream stream, which ends RevenueCat's
-                    // subscription and discards whatever it still buffers.
                     for await info in subscribe() {
                         if !fence.holds { continue subscriptions }
-                        // RevenueCat starts every subscription by replaying the customer info it
-                        // last sent, which an identity change does not replace. An offline logout
-                        // leaves the previous user's info there.
-                        let nonLiveSource: EntitlementSnapshot.Source
+                        let freshness: SnapshotFreshness
                         if isFirstValue {
                             isFirstValue = false
-                            nonLiveSource = .cacheSeed
+                            freshness = .checkRequestDate(nonLive: .cacheSeed)
                             guard
                                 describesCustomer(
                                     info,
@@ -421,17 +438,15 @@ public struct RevenueCatPaywallService: PaywallService {
                                 )
                             else { continue }
                         } else {
-                            // Subsequent stream emissions are live SDK updates during this session.
-                            // Labelling them `.live` avoids device clock skew causing PaywallPlugin
-                            // to drop post-refresh stream updates as `.cacheSeed`.
-                            nonLiveSource = .live
+                            freshness = .alwaysLive
                         }
                         guard
                             let snapshot = try? makeSnapshot(
                                 from: info,
                                 entitlementID: entitlementID,
                                 permanentLicenseEntitlementID: permanentLicenseEntitlementID,
-                                nonLiveSource: nonLiveSource
+                                freshness: freshness,
+                                verificationMode: verificationPolicy()
                             )
                         else { continue }
                         if await !yieldIfFenceHolds(
@@ -451,8 +466,6 @@ public struct RevenueCatPaywallService: PaywallService {
         }
     }
 
-    /// Re-checks `fence.holds` on `@MainActor` (where package identity operations advance the gate)
-    /// right before yielding, closing the TOCTOU window between mapping and delivery.
     @MainActor
     private static func yieldIfFenceHolds(
         fence: RevenueCatIdentityOperationGate.Fence,
@@ -464,9 +477,6 @@ public struct RevenueCatPaywallService: PaywallService {
         return true
     }
 
-    /// Whether `info` belongs to the RevenueCat customer that `appUserID` identifies.
-    ///
-    /// `originalAppUserId` names a customer across all of its aliases, and RevenueCat caches customer info per app user ID. Info matches when its customer's original ID is `appUserID` or is the original ID of the info cached for `appUserID`. Without a cache entry, info whose original ID differs from `appUserID` does not match.
     static func describesCustomer(
         _ info: CustomerInfo,
         appUserID: String,
@@ -480,28 +490,53 @@ public struct RevenueCatPaywallService: PaywallService {
         from info: CustomerInfo,
         entitlementID: String,
         permanentLicenseEntitlementID: String?,
-        nonLiveSource: EntitlementSnapshot.Source
+        freshness: SnapshotFreshness,
+        verificationMode: RevenueCatPaywall.EntitlementVerification = .informational
     ) throws(RevenueCatPaywallError) -> EntitlementSnapshot {
         let pro = info.entitlements[entitlementID]
         let permanentLicense = permanentLicenseEntitlementID.flatMap { info.entitlements[$0] }
         guard
-            info.entitlements.verification != .failed,
-            pro?.verification != .failed,
-            permanentLicense?.verification != .failed
+            isVerificationAccepted(info.entitlements.verification, mode: verificationMode),
+            pro.map({ isVerificationAccepted($0.verification, mode: verificationMode) }) ?? true,
+            permanentLicense.map({ isVerificationAccepted($0.verification, mode: verificationMode) })
+                ?? true
         else {
             logger.fault(
                 """
-                RevenueCat entitlement signature verification failed; the response is rejected.
+                RevenueCat entitlement signature verification rejected the response under \
+                \(String(describing: verificationMode), privacy: .public).
                 """
             )
             throw .verificationFailed
         }
-        let isFresh =
-            nonLiveSource == .live || abs(info.requestDate.timeIntervalSinceNow) <= liveResponseWindow
+
+        let source: EntitlementSnapshot.Source
+        switch freshness {
+        case .alwaysLive:
+            source = .live
+        case .alwaysCache:
+            source = .cache
+        case .checkRequestDate(let nonLive):
+            let isFresh = abs(info.requestDate.timeIntervalSinceNow) <= liveResponseWindow
+            source = isFresh ? .live : nonLive
+        }
+
         return EntitlementSnapshot(
             isPro: pro?.isActive == true,
             hasPermanentLicense: permanentLicense?.isActive == true,
-            source: isFresh ? .live : nonLiveSource
+            source: source
         )
+    }
+
+    private static func isVerificationAccepted(
+        _ result: VerificationResult,
+        mode: RevenueCatPaywall.EntitlementVerification
+    ) -> Bool {
+        switch mode {
+        case .informational:
+            result == .verified || result == .verifiedOnDevice
+        case .disabled:
+            result != .failed
+        }
     }
 }

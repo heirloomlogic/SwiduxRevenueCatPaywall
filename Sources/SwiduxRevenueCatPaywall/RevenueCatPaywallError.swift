@@ -3,16 +3,19 @@
 //  SwiduxRevenueCatPaywall
 //
 
-import Foundation
-import SwiduxPaywall
+public import Foundation
+public import SwiduxPaywall
 
-/// Errors ``RevenueCatPaywallService`` raises itself, as opposed to errors it propagates from the RevenueCat SDK.
+/// Errors ``RevenueCatPaywallService`` raises itself, as opposed to errors it propagates from the
+/// RevenueCat SDK.
 public enum RevenueCatPaywallError: Error, Equatable, Hashable, CaseIterable, Sendable {
     /// RevenueCat has not been configured, so the requested operation cannot start.
     case notConfigured
-    /// The response or a configured entitlement failed signature verification, so no snapshot was produced.
+    /// The response or a configured entitlement failed signature verification (or lacked a
+    /// signature when verification is enabled), so no snapshot was produced.
     case verificationFailed
-    /// The purchase identity changed while a read or restore was in flight, so its result was discarded instead of being reported for the new identity.
+    /// The purchase identity changed while a read or restore was in flight, so its result was
+    /// discarded instead of being reported for the new identity.
     case identityChanged
 }
 
@@ -28,7 +31,8 @@ public enum RevenueCatPaywallIdentity: Equatable, Hashable, Sendable {
 public struct RevenueCatPaywallIdentityResult: Equatable, Sendable {
     /// The identity active after the operation.
     public let identity: RevenueCatPaywallIdentity
-    /// The mapped entitlement state returned by the provider. Failed signature verification is rejected; `.disabled` accepts responses without a signature check. This is `nil` only when logout is called while already anonymous and no cached customer info passes that policy.
+    /// The mapped entitlement state returned by the provider. `nil` only when logout is called
+    /// while already anonymous and no cached customer info exists.
     public let snapshot: EntitlementSnapshot?
     /// Whether the active identity differs from the identity observed before the operation.
     public let identityChanged: Bool
@@ -37,9 +41,10 @@ public struct RevenueCatPaywallIdentityResult: Equatable, Sendable {
     ///
     /// - Parameters:
     ///   - identity: The identity active after the operation.
-    ///   - snapshot: The mapped entitlement state returned by the provider, or `nil` for an
-    ///     already-anonymous logout with no accepted cached customer info.
-    ///   - identityChanged: Whether the active identity differs from the identity before the operation.
+    ///   - snapshot: The mapped entitlement state returned by the provider, or `nil` when logout
+    ///     was a no-op with no cached customer info.
+    ///   - identityChanged: Whether the active identity differs from the identity before the
+    ///     operation.
     public init(
         identity: RevenueCatPaywallIdentity,
         snapshot: EntitlementSnapshot?,
@@ -65,11 +70,13 @@ public struct RevenueCatPaywallIdentityError: Error, Equatable, Hashable, Sendab
     public enum Reason: Equatable, Hashable, CaseIterable, Sendable {
         /// RevenueCat has not been configured yet.
         case notConfigured
+        /// The task was cancelled before the identity operation started.
+        case cancelled
         /// The supplied application user identifier was rejected as invalid.
         case invalidAppUserID
         /// A network or connectivity error prevented completing the request.
         case networkUnavailable
-        /// The returned customer information failed entitlement signature verification.
+        /// The returned customer information did not pass entitlement signature verification.
         case verificationFailed
         /// The provider rejected the operation due to SDK or credentials misconfiguration.
         case configuration
@@ -131,6 +138,8 @@ extension RevenueCatPaywallIdentityError: LocalizedError {
         switch reason {
         case .notConfigured:
             "Purchases aren't available yet. Please try again."
+        case .cancelled:
+            "The account operation was cancelled."
         case .invalidAppUserID:
             "The account identifier is invalid."
         case .networkUnavailable:

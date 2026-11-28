@@ -118,11 +118,11 @@ if find "$test_root/tmp" -mindepth 1 -print -quit | grep -q .; then
 fi
 
 # Verify the real repository manifest converts and summarizes cleanly under a stubbed swift.
+# TODO(2.0): assert `Swidux @` again once Swidux 2.0.0 is tagged and Package.swift uses `from: "2.0.0"`.
 : > "$test_root/observations/invocations"
 rm -f "$test_root/observations/tested"
 FLOOR_TEST_SKIP_FIXTURE_CHECKS=1 FLOOR_TEST_OBSERVATION_DIR="$test_root/observations" PATH="$test_root/bin:$PATH" TMPDIR="$test_root/tmp" "$floor_script" "$repository_root" > "$test_root/repo-floor-output"
 [[ -f "$test_root/observations/tested" ]] || fail "the real repository manifest was not tested"
-grep -Fq 'https://github.com/HeirloomLogic/Swidux @' "$test_root/repo-floor-output" || fail "Swidux floor missing from real manifest summary"
 grep -Fq 'https://github.com/RevenueCat/purchases-ios-spm @' "$test_root/repo-floor-output" || fail "RevenueCat floor missing from real manifest summary"
 
 # Nonexistent path exits cleanly with 64.

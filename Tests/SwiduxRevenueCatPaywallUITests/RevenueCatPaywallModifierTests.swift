@@ -9,43 +9,33 @@ import Testing
 
 @testable import SwiduxRevenueCatPaywallUI
 
-@Suite("RevenueCatPaywallAndCustomerCenterModifier")
+@Suite("RevenueCatPaywallModifier")
 @MainActor
-struct RevenueCatPaywallAndCustomerCenterModifierTests {
+struct RevenueCatPaywallModifierTests {
     @Test("paywallBinding reads state.isPresented")
     func paywallBindingReadsState() {
-        let recorder = ActionRecorder()
-        let presented = RevenueCatPaywallAndCustomerCenterModifier(
+        let presented = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: true),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
-            onAction: recorder.record
+            onAction: { _ in }
         )
-        let hidden = RevenueCatPaywallAndCustomerCenterModifier(
+        let hidden = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: false),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
-            onAction: recorder.record
+            onAction: { _ in }
         )
 
-        #expect(presented.paywallBinding.wrappedValue == true)
-        #expect(hidden.paywallBinding.wrappedValue == false)
+        #expect(presented.paywallBinding.wrappedValue)
+        #expect(!hidden.paywallBinding.wrappedValue)
     }
 
     @Test("customerCenterBinding applies the platform presentation policy")
     func customerCenterBindingUsesPlatformPolicy() {
-        let recorder = ActionRecorder()
-        let bothRequested = RevenueCatPaywallAndCustomerCenterModifier(
+        let bothRequested = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: true, isCustomerCenterPresented: true),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
-            onAction: recorder.record
+            onAction: { _ in }
         )
-        let centerOnly = RevenueCatPaywallAndCustomerCenterModifier(
+        let centerOnly = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: false, isCustomerCenterPresented: true),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
-            onAction: recorder.record
+            onAction: { _ in }
         )
 
         #if os(iOS)
@@ -53,112 +43,74 @@ struct RevenueCatPaywallAndCustomerCenterModifierTests {
         #else
         #expect(bothRequested.customerCenterBinding.wrappedValue)
         #endif
-        #expect(centerOnly.customerCenterBinding.wrappedValue == true)
+        #expect(centerOnly.customerCenterBinding.wrappedValue)
     }
 
     @Test("paywallBinding setter dispatches .dismiss only when set to false")
     func paywallBindingSetterDispatchesOnDismissal() {
-        let recorder = ActionRecorder()
-        let modifier = RevenueCatPaywallAndCustomerCenterModifier(
+        var actions: [PaywallAction] = []
+        let modifier = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: true),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
-            onAction: recorder.record
+            onAction: { actions.append($0) }
         )
 
         modifier.paywallBinding.wrappedValue = true
-        #expect(recorder.snapshot.isEmpty, "setting to true should not dispatch")
+        #expect(actions.isEmpty)
 
         modifier.paywallBinding.wrappedValue = false
-        let actions = recorder.snapshot
-        #expect(actions.count == 1)
-        if case .dismiss = actions.first {
-        } else {
-            Issue.record("expected .dismiss, got \(String(describing: actions.first))")
-        }
+        #expect(actions == [.dismiss])
     }
 
     @Test("customerCenterBinding setter dispatches .dismissCustomerCenter only when set to false")
     func customerCenterBindingSetterDispatchesOnDismissal() {
-        let recorder = ActionRecorder()
-        let modifier = RevenueCatPaywallAndCustomerCenterModifier(
+        var actions: [PaywallAction] = []
+        let modifier = RevenueCatPaywallModifier(
             state: PaywallState(isCustomerCenterPresented: true),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
-            onAction: recorder.record
+            onAction: { actions.append($0) }
         )
 
         modifier.customerCenterBinding.wrappedValue = true
-        #expect(recorder.snapshot.isEmpty, "setting to true should not dispatch")
+        #expect(actions.isEmpty)
 
         modifier.customerCenterBinding.wrappedValue = false
-        let actions = recorder.snapshot
-        #expect(actions.count == 1)
-        if case .dismissCustomerCenter = actions.first {
-        } else {
-            Issue.record(
-                "expected .dismissCustomerCenter, got \(String(describing: actions.first))"
-            )
-        }
+        #expect(actions == [.dismissCustomerCenter])
     }
 
-    @Test("The state modifier forwards requestedReason as a placement")
-    func requestedReasonBecomesPlacement() {
-        let modifier = RevenueCatPaywallAndCustomerCenterModifier(
+    @Test("requestedReason becomes placement unless explicit offeringIdentifier is set or reason is blank")
+    func placementIdentifierRules() {
+        let fromReason = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: true, requestedReason: "export"),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
             onAction: { _ in }
         )
-
-        #expect(modifier.placementIdentifier == "export")
-    }
-
-    @Test("An explicit offering identifier takes precedence over requestedReason")
-    func explicitOfferingTakesPrecedence() {
-        let modifier = RevenueCatPaywallAndCustomerCenterModifier(
+        let overridden = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: true, requestedReason: "export"),
             offeringIdentifier: "winback",
-            displayCloseButton: true,
             onAction: { _ in }
         )
-
-        #expect(modifier.placementIdentifier == nil)
-    }
-
-    @Test("Empty or whitespace requestedReason is not forwarded as a placement")
-    func emptyRequestedReasonProducesNoPlacement() {
-        let modifier = RevenueCatPaywallAndCustomerCenterModifier(
+        let blankReason = RevenueCatPaywallModifier(
             state: PaywallState(isPresented: true, requestedReason: "   "),
-            offeringIdentifier: nil,
-            displayCloseButton: true,
             onAction: { _ in }
         )
 
-        #expect(modifier.placementIdentifier == nil)
+        #expect(fromReason.placementIdentifier == "export")
+        #expect(overridden.placementIdentifier == nil)
+        #expect(blankReason.placementIdentifier == nil)
     }
 
     @Test("Automatic presentation uses the platform default and conforms to Hashable")
     func automaticPresentationUsesPlatformDefault() {
         #expect(Set([RevenueCatPaywallPresentationStyle.automatic, .sheet]).count == 2)
         #if os(iOS)
-        #expect(RevenueCatPaywallPresentationStyle.automatic.resolved(horizontalSizeClass: .compact) == .fullScreen)
-        #expect(RevenueCatPaywallPresentationStyle.automatic.resolved(horizontalSizeClass: .regular) == .sheet)
+        #expect(
+            RevenueCatPaywallPresentationStyle.automatic.resolved(horizontalSizeClass: .compact)
+                == .fullScreen
+        )
+        #expect(
+            RevenueCatPaywallPresentationStyle.automatic.resolved(horizontalSizeClass: .regular)
+                == .sheet
+        )
         #else
         #expect(RevenueCatPaywallPresentationStyle.automatic.resolved() == .sheet)
         #endif
-    }
-}
-
-private final class ActionRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var actions: [PaywallAction] = []
-
-    func record(_ action: PaywallAction) {
-        lock.withLock { actions.append(action) }
-    }
-
-    var snapshot: [PaywallAction] {
-        lock.withLock { actions }
     }
 }

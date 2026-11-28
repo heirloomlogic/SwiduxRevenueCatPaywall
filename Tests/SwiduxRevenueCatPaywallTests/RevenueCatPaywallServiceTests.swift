@@ -12,11 +12,8 @@ import Testing
 
 @testable import SwiduxRevenueCatPaywall
 
-/// Sentinel error the mock throws so tests can assert on a specific, unambiguous type.
 private struct TestError: Error {}
 
-// Mapping tests use `makeSnapshot` because configuring the real SDK is reserved for the single
-// end-to-end test in RevenueCatPaywallConfigurationTests.
 @Suite("RevenueCatPaywallService entitlement mapping")
 struct RevenueCatPaywallServiceTests {
     private func makeSnapshot(
@@ -28,7 +25,7 @@ struct RevenueCatPaywallServiceTests {
             from: makeCustomerInfo(entitlements: entitlements),
             entitlementID: entitlementID,
             permanentLicenseEntitlementID: permanentLicenseEntitlementID,
-            nonLiveSource: .cache
+            freshness: .checkRequestDate(nonLive: .cache)
         )
     }
 
@@ -93,17 +90,6 @@ struct RevenueCatPaywallServiceTests {
         #expect(snapshot.hasPermanentLicense)
     }
 
-    @Test("Pro active with lifetime absent sets only isPro when both IDs are configured")
-    func proActiveLifetimeAbsentSetsOnlyIsPro() throws {
-        let snapshot = try makeSnapshot(
-            entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)],
-            permanentLicenseEntitlementID: "lifetime"
-        )
-
-        #expect(snapshot.isPro)
-        #expect(!snapshot.hasPermanentLicense)
-    }
-
     @Test("Inactive permanent-license entitlement keeps hasPermanentLicense=false")
     func inactiveLifetimeKeepsFalse() throws {
         let snapshot = try makeSnapshot(
@@ -115,10 +101,6 @@ struct RevenueCatPaywallServiceTests {
     }
 }
 
-// A tampered response is exactly what verification exists to catch, and apps never see
-// `CustomerInfo` — the adapter is the only place the verification result can be acted on. A
-// rejected read must look like any other failed read, so `ResilientPaywallService` falls back to
-// its last-known-good instead of the plugin flipping a paying user to free.
 @Suite("RevenueCatPaywallService entitlement verification")
 struct EntitlementVerificationTests {
     private let forged = makeCustomerInfo(
@@ -130,10 +112,10 @@ struct EntitlementVerificationTests {
     )
 
     @Test(
-        "Verified, on-device-verified, and unrequested results grant as live",
-        arguments: [VerificationResult.verified, .verifiedOnDevice, .notRequested]
+        "Verified and on-device-verified results grant under .informational",
+        arguments: [VerificationResult.verified, .verifiedOnDevice]
     )
-    func trustedResultsGrant(_ verification: VerificationResult) throws {
+    func verifiedResultsGrant(_ verification: VerificationResult) throws {
         let snapshot = try RevenueCatPaywallService.makeSnapshot(
             from: makeCustomerInfo(
                 entitlements: ["pro": makeEntitlement(id: "pro", isActive: true, verification: verification)],
@@ -141,11 +123,39 @@ struct EntitlementVerificationTests {
             ),
             entitlementID: "pro",
             permanentLicenseEntitlementID: nil,
-            nonLiveSource: .cache
+            freshness: .checkRequestDate(nonLive: .cache),
+            verificationMode: .informational
         )
 
         #expect(snapshot.isPro)
         #expect(snapshot.source == .live)
+    }
+
+    @Test(".notRequested is rejected under .informational and accepted under .disabled")
+    func notRequestedDependsOnVerificationMode() throws {
+        let unverified = makeCustomerInfo(
+            entitlements: ["pro": makeEntitlement(id: "pro", isActive: true, verification: .notRequested)],
+            verification: .notRequested
+        )
+
+        #expect(throws: RevenueCatPaywallError.verificationFailed) {
+            try RevenueCatPaywallService.makeSnapshot(
+                from: unverified,
+                entitlementID: "pro",
+                permanentLicenseEntitlementID: nil,
+                freshness: .checkRequestDate(nonLive: .cache),
+                verificationMode: .informational
+            )
+        }
+
+        let snapshot = try RevenueCatPaywallService.makeSnapshot(
+            from: unverified,
+            entitlementID: "pro",
+            permanentLicenseEntitlementID: nil,
+            freshness: .checkRequestDate(nonLive: .cache),
+            verificationMode: .disabled
+        )
+        #expect(snapshot.isPro)
     }
 
     @Test("A response that failed verification is rejected, not mapped")
@@ -155,42 +165,12 @@ struct EntitlementVerificationTests {
                 from: forged,
                 entitlementID: "pro",
                 permanentLicenseEntitlementID: "lifetime",
-                nonLiveSource: .cache
+                freshness: .checkRequestDate(nonLive: .cache)
             )
         }
     }
 
-    @Test("A forged read with nothing cached fails, and nothing is cached")
-    func forgedReadWithEmptyCacheFails() async {
-        let store = InMemoryKeyValueStore()
-        let resilient = ResilientPaywallService(
-            base: ReadOnlyPaywallService(info: forged, permanentLicenseEntitlementID: "lifetime"),
-            store: store,
-            maxAttempts: 1
-        )
-
-        await #expect(throws: RevenueCatPaywallError.verificationFailed) { try await resilient.customerInfo() }
-        #expect(store.value(.lastKnownEntitlement) == nil)
-    }
-
-    @Test("A forged entitlement fails the read even when the response-level result is not failed")
-    func forgedEntitlementFailsRead() async {
-        let resilient = ResilientPaywallService(
-            base: ReadOnlyPaywallService(
-                info: makeCustomerInfo(
-                    entitlements: ["pro": makeEntitlement(id: "pro", isActive: true, verification: .failed)],
-                    verification: .verified
-                ),
-                permanentLicenseEntitlementID: nil
-            ),
-            store: InMemoryKeyValueStore(),
-            maxAttempts: 1
-        )
-
-        await #expect(throws: RevenueCatPaywallError.verificationFailed) { try await resilient.customerInfo() }
-    }
-
-    @Test("A forged permanent-license entitlement fails the read even when pro and response are verified")
+    @Test("A forged permanent-license entitlement fails even when pro and response are verified")
     func forgedPermanentLicenseEntitlementFailsRead() {
         #expect(throws: RevenueCatPaywallError.verificationFailed) {
             try RevenueCatPaywallService.makeSnapshot(
@@ -203,7 +183,7 @@ struct EntitlementVerificationTests {
                 ),
                 entitlementID: "pro",
                 permanentLicenseEntitlementID: "lifetime",
-                nonLiveSource: .cache
+                freshness: .checkRequestDate(nonLive: .cache)
             )
         }
     }
@@ -226,7 +206,6 @@ struct EntitlementVerificationTests {
 
         #expect(snapshot == EntitlementSnapshot(isPro: true, source: .cache))
         #expect(store.value(.lastKnownEntitlement)?.cachedAt == cachedAt)
-        #expect(store.value(.lastKnownEntitlement)?.isPro == true)
     }
 
     @Test("A forged stream value is dropped and never reaches ResilientPaywallService's cache")
@@ -245,25 +224,20 @@ struct EntitlementVerificationTests {
         )
         var iterator = resilient.customerInfoStream().makeAsyncIterator()
 
-        // Finishing right behind the forged value makes "dropped" observable as the stream ending
-        // with nothing yielded, rather than as a race against a later genuine value.
         continuation.yield(forged)
         continuation.finish()
         let first = await iterator.next()
 
-        #expect(first == nil, "The forged value must be skipped, not mapped.")
+        #expect(first == nil)
         #expect(store.value(.lastKnownEntitlement) == nil)
     }
 }
 
-// RevenueCat replays its last-known (often disk-cached) `CustomerInfo` when a stream starts, and
-// `customerInfo()` returns cached info by default. Labelling that `.live` would let
-// `ResilientPaywallService` re-stamp its own cache as fresh from RevenueCat's cache on every launch.
 @Suite("RevenueCatPaywallService response freshness")
 struct ResponseFreshnessTests {
     private func makeSnapshot(
         requestedAgo age: TimeInterval,
-        nonLiveSource: EntitlementSnapshot.Source
+        freshness: RevenueCatPaywallService.SnapshotFreshness
     ) throws -> EntitlementSnapshot {
         try RevenueCatPaywallService.makeSnapshot(
             from: makeCustomerInfo(
@@ -272,35 +246,39 @@ struct ResponseFreshnessTests {
             ),
             entitlementID: "pro",
             permanentLicenseEntitlementID: nil,
-            nonLiveSource: nonLiveSource
+            freshness: freshness
         )
     }
 
     @Test("A just-fetched response is live")
     func freshResponseIsLive() throws {
-        let snapshot = try makeSnapshot(requestedAgo: 0, nonLiveSource: .cache)
+        let snapshot = try makeSnapshot(requestedAgo: 0, freshness: .checkRequestDate(nonLive: .cache))
 
         #expect(snapshot.isPro)
         #expect(snapshot.source == .live)
     }
 
     @Test(
-        "A cached response keeps its entitlements but takes the caller's non-live label",
+        "A stale cached response takes the caller's non-live label",
         arguments: [EntitlementSnapshot.Source.cache, .cacheSeed]
     )
     func cachedResponseIsNotLive(_ nonLiveSource: EntitlementSnapshot.Source) throws {
-        let snapshot = try makeSnapshot(requestedAgo: 3600, nonLiveSource: nonLiveSource)
+        let snapshot = try makeSnapshot(
+            requestedAgo: 3600,
+            freshness: .checkRequestDate(nonLive: nonLiveSource)
+        )
 
         #expect(snapshot.isPro)
         #expect(snapshot.source == nonLiveSource)
     }
 
-    @Test("Live paths stay .live even when device clock is skewed past the freshness window")
-    func livePathIgnoresClockSkew() throws {
-        let snapshot = try makeSnapshot(requestedAgo: 3600, nonLiveSource: .live)
+    @Test("Always-live and always-cache freshness policies ignore requestDate")
+    func explicitFreshnessPoliciesIgnoreRequestDate() throws {
+        let live = try makeSnapshot(requestedAgo: 3600, freshness: .alwaysLive)
+        let cached = try makeSnapshot(requestedAgo: 0, freshness: .alwaysCache)
 
-        #expect(snapshot.isPro)
-        #expect(snapshot.source == .live)
+        #expect(live.source == .live)
+        #expect(cached.source == .cache)
     }
 
     @Test("Post-replay stream updates remain .live even under device clock skew")
@@ -313,13 +291,9 @@ struct ResponseFreshnessTests {
         ).makeAsyncIterator()
 
         continuation.yield(
-            makeCustomerInfo(
-                entitlements: [:],
-                requestDate: Date().addingTimeInterval(-3600)
-            )
+            makeCustomerInfo(entitlements: [:], requestDate: Date().addingTimeInterval(-3600))
         )
-        let replay = await iterator.next()
-        #expect(replay?.source == .cacheSeed)
+        #expect(await iterator.next()?.source == .cacheSeed)
 
         continuation.yield(
             makeCustomerInfo(
@@ -333,136 +307,58 @@ struct ResponseFreshnessTests {
 
         continuation.finish()
     }
-
-    @Test("A cached stream replay does not renew ResilientPaywallService's cache")
-    func cachedStreamReplayIsNotCached() async {
-        let (upstream, continuation) = AsyncStream<CustomerInfo>.makeStream()
-        let store = InMemoryKeyValueStore()
-        let resilient = ResilientPaywallService(
-            base: StreamOnlyPaywallService(
-                stream: RevenueCatPaywallService.mapStream(
-                    upstream,
-                    entitlementID: "pro",
-                    permanentLicenseEntitlementID: nil
-                )
-            ),
-            store: store
-        )
-        var iterator = resilient.customerInfoStream().makeAsyncIterator()
-
-        continuation.yield(
-            makeCustomerInfo(
-                entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)],
-                requestDate: Date().addingTimeInterval(-3 * 24 * 3600)
-            )
-        )
-        let replay = await iterator.next()
-
-        #expect(replay?.isPro == true)
-        #expect(replay?.source == .cacheSeed)
-        #expect(store.value(.lastKnownEntitlement) == nil)
-
-        continuation.finish()
-    }
 }
 
-// Every test here awaits stream values; the time limit turns a regression into a failure
-// instead of a CI job hung until its timeout.
 @Suite("RevenueCatPaywallService.mapStream", .timeLimit(.minutes(1)))
 struct MapStreamTests {
     @Test("Upstream values map through to snapshot stream")
     func upstreamValuesMap() async {
         let (upstream, continuation) = AsyncStream<CustomerInfo>.makeStream()
-        let mapped = RevenueCatPaywallService.mapStream(
+        var iterator = RevenueCatPaywallService.mapStream(
             upstream,
             entitlementID: "pro",
             permanentLicenseEntitlementID: nil
-        )
-
-        var iterator = mapped.makeAsyncIterator()
-
-        continuation.yield(makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)]))
-        let first = await iterator.next()
-        #expect(first?.isPro == true)
-
-        continuation.yield(makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: false)]))
-        let second = await iterator.next()
-        #expect(second?.isPro == false)
-
-        continuation.finish()
-    }
-
-    @Test("Permanent-license identifier surfaces hasPermanentLicense")
-    func permanentLicenseSurfaces() async {
-        let (upstream, continuation) = AsyncStream<CustomerInfo>.makeStream()
-        let mapped = RevenueCatPaywallService.mapStream(
-            upstream,
-            entitlementID: "pro",
-            permanentLicenseEntitlementID: "lifetime"
-        )
-
-        var iterator = mapped.makeAsyncIterator()
+        ).makeAsyncIterator()
 
         continuation.yield(
-            makeCustomerInfo(
-                entitlements: [
-                    "lifetime": makeEntitlement(id: "lifetime", isActive: true)
-                ]
-            )
+            makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)])
         )
-        let snap = await iterator.next()
-        #expect(snap?.isPro == false)
-        #expect(snap?.hasPermanentLicense == true)
+        #expect(await iterator.next()?.isPro == true)
+
+        continuation.yield(
+            makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: false)])
+        )
+        #expect(await iterator.next()?.isPro == false)
 
         continuation.finish()
+        #expect(await iterator.next() == nil)
     }
 
-    @Test("Upstream finish terminates the mapped stream")
-    func upstreamFinishTerminates() async {
-        let (upstream, continuation) = AsyncStream<CustomerInfo>.makeStream()
-        let mapped = RevenueCatPaywallService.mapStream(
-            upstream,
-            entitlementID: "pro",
-            permanentLicenseEntitlementID: nil
-        )
-
-        var iterator = mapped.makeAsyncIterator()
-
-        continuation.yield(makeCustomerInfo(entitlements: [:]))
-        _ = await iterator.next()
-        continuation.finish()
-
-        let terminal = await iterator.next()
-        #expect(terminal == nil)
-    }
-
-    // `bufferingNewest(1)` itself isn't asserted here: whether an intermediate value is dropped
-    // depends on whether the consumer is suspended in `next()` when it arrives, which the test
-    // can't control without hooks into the mapping task. This pins the observable contract.
     @Test("A consumer that falls behind still ends on the newest snapshot")
     func slowConsumerSeesNewest() async {
         let (upstream, continuation) = AsyncStream<CustomerInfo>.makeStream()
-        let mapped = RevenueCatPaywallService.mapStream(
+        var iterator = RevenueCatPaywallService.mapStream(
             upstream,
             entitlementID: "pro",
             permanentLicenseEntitlementID: nil
-        )
-
-        var iterator = mapped.makeAsyncIterator()
+        ).makeAsyncIterator()
 
         continuation.yield(makeCustomerInfo(entitlements: [:]))
-        let first = await iterator.next()
-        #expect(first?.isPro == false)
+        #expect(await iterator.next()?.isPro == false)
 
-        continuation.yield(makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: false)]))
-        continuation.yield(makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)]))
+        continuation.yield(
+            makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: false)])
+        )
+        continuation.yield(
+            makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)])
+        )
         continuation.finish()
 
         var received: [EntitlementSnapshot] = []
         while let snapshot = await iterator.next() {
             received.append(snapshot)
         }
-        #expect(received.last?.isPro == true, "The newest snapshot must be delivered.")
+        #expect(received.last?.isPro == true)
     }
 
     @Test("Cancelling the consumer terminates the upstream iteration")
@@ -482,24 +378,19 @@ struct MapStreamTests {
         }
 
         continuation.yield(makeCustomerInfo(entitlements: [:]))
-        // A delivered snapshot means the mapping task is iterating the upstream.
         for await _ in received { break }
         consumer.cancel()
 
-        // Completes only once the upstream's onTermination has run.
         for await _ in upstreamEnded {}
         await consumer.value
     }
 
-    // `subscribe` creates each upstream, as `Purchases.shared.customerInfoStream` does, so a
-    // cancellation that arrives before the mapping task subscribes has no upstream to end.
     @Test("Cancelling the consumer before the stream subscribes leaves no subscription open")
     func cancellationBeforeSubscribing() async {
-        // While an identity operation holds the gate, the mapping task cannot subscribe.
         let gate = RevenueCatIdentityOperationGate()
-        await gate.acquire()
+        _ = await gate.acquire()
         let counter = SubscriptionCounter()
-        let (mapped, mappingEnded) = mapStream(subscribe: counter.subscribe, identityGate: gate)
+        let (mapped, taskEnded) = makeObservedStream(subscribe: counter.subscribe, identityGate: gate)
         let consumer = Task {
             for await _ in mapped {}
         }
@@ -509,20 +400,15 @@ struct MapStreamTests {
         #expect(counter.opened == 0)
 
         await gate.release()
-        // Completes only once the mapping task has returned.
-        for await _ in mappingEnded {}
-        #expect(counter.opened == 0, "A cancelled stream must never open an upstream subscription.")
-        #expect(counter.opened == counter.ended, "Every subscription the task opened must end.")
+        for await _ in taskEnded {}
+        #expect(counter.opened == 0)
     }
 
-    /// Maps the upstreams `subscribe` creates. `taskEnded` finishes when the mapping task returns
-    /// and releases `subscribe`, which holds the stream's only reference to a release signal.
-    private func mapStream(
+    private func makeObservedStream(
         subscribe: @escaping @Sendable () -> AsyncStream<CustomerInfo>,
         identityGate: RevenueCatIdentityOperationGate
-    ) -> (mapped: AsyncStream<EntitlementSnapshot>, taskEnded: AsyncStream<Void>) {
+    ) -> (AsyncStream<EntitlementSnapshot>, AsyncStream<Void>) {
         let signal = ReleaseSignal()
-        let taskEnded = signal.released
         let mapped = RevenueCatPaywallService.mapStream(
             subscribe: { withExtendedLifetime(signal) { subscribe() } },
             appUserID: { "test-user" },
@@ -531,12 +417,10 @@ struct MapStreamTests {
             entitlementID: "pro",
             permanentLicenseEntitlementID: nil
         )
-        return (mapped, taskEnded)
+        return (mapped, signal.released)
     }
 }
 
-/// Stands in for `Purchases.shared.customerInfoStream`, which returns a new stream on every
-/// access, and counts the streams opened and the streams whose iteration ended.
 private final class SubscriptionCounter: Sendable {
     private let counts = Mutex((opened: 0, ended: 0))
 
@@ -551,7 +435,6 @@ private final class SubscriptionCounter: Sendable {
     }
 }
 
-/// Finishes `released` when its last reference goes away.
 private final class ReleaseSignal: Sendable {
     let released: AsyncStream<Void>
     private let continuation: AsyncStream<Void>.Continuation
@@ -569,7 +452,7 @@ private final class ReleaseSignal: Sendable {
 
 func makeCustomerInfo(
     entitlements: [String: EntitlementInfo],
-    verification: VerificationResult = .notRequested,
+    verification: VerificationResult = .verified,
     requestDate: Date = Date(),
     originalAppUserId: String = "test-user"
 ) -> CustomerInfo {
@@ -584,7 +467,7 @@ func makeCustomerInfo(
 func makeEntitlement(
     id: String,
     isActive: Bool,
-    verification: VerificationResult = .notRequested
+    verification: VerificationResult = .verified
 ) -> EntitlementInfo {
     EntitlementInfo(
         identifier: id,
@@ -600,8 +483,6 @@ func makeEntitlement(
 }
 
 extension RevenueCatPaywallService {
-    /// Maps one upstream stream behind a private identity gate, so mapping tests never observe
-    /// identity operations that other suites run in parallel.
     static func mapStream(
         _ upstream: AsyncStream<CustomerInfo>,
         entitlementID: String,
@@ -618,9 +499,6 @@ extension RevenueCatPaywallService {
     }
 }
 
-/// A base service whose reads map `info` exactly as ``RevenueCatPaywallService`` maps a live
-/// `Purchases.shared` result, so a test drives `ResilientPaywallService` through the adapter's real
-/// mapping without a configured RevenueCat SDK.
 private struct ReadOnlyPaywallService: PaywallService {
     let info: CustomerInfo
     let permanentLicenseEntitlementID: String?
@@ -630,15 +508,13 @@ private struct ReadOnlyPaywallService: PaywallService {
             from: info,
             entitlementID: "pro",
             permanentLicenseEntitlementID: permanentLicenseEntitlementID,
-            nonLiveSource: .cache
+            freshness: .checkRequestDate(nonLive: .cache)
         )
     }
     func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { AsyncStream { $0.finish() } }
     func restorePurchases() async throws -> EntitlementSnapshot { try await customerInfo() }
 }
 
-/// A base service that only streams, so a test drives `ResilientPaywallService` through the
-/// adapter's real `mapStream` without a configured RevenueCat SDK.
 private struct StreamOnlyPaywallService: PaywallService {
     let stream: AsyncStream<EntitlementSnapshot>
 

@@ -145,7 +145,7 @@ struct IdentityFenceTests {
 
     @Test("Cancelling a read waiting on the identity gate unblocks immediately without fetching")
     func cancellingWaitingReadDoesNotFetch() async {
-        await gate.acquire()
+        _ = await gate.acquire()
         let fetched = Mutex(false)
         let service = self.service
         let read = Task {
@@ -163,6 +163,42 @@ struct IdentityFenceTests {
         await #expect(throws: CancellationError.self) { try await read.value }
         #expect(!fetched.withLock { $0 })
         gate.release()
+    }
+
+    @Test("ResilientPaywallService.clearCache() prevents B from inheriting A's cached pro entitlement offline")
+    func resilientClearCacheIsolatesAccountsOffline() async {
+        let user = AppUserID("A")
+        let service = self.service
+        let store = InMemoryKeyValueStore()
+        let offline = Mutex(false)
+        let resilient = ResilientPaywallService(
+            base: FencedReadService(service: service, user: user) {
+                if offline.withLock({ $0 }) {
+                    throw NSError(
+                        domain: ErrorCode.errorDomain,
+                        code: ErrorCode.offlineConnectionError.rawValue
+                    )
+                }
+                return user.current == "A" ? proInfo() : freeInfo(for: user.current)
+            },
+            store: store,
+            maxAttempts: 1,
+            retryBaseDelay: .zero
+        )
+
+        let aSnapshot = try? await resilient.customerInfo()
+        #expect(aSnapshot?.isPro == true)
+        #expect(store.value(.lastKnownEntitlement)?.isPro == true)
+
+        #expect(resilient.clearCache())
+        await Transition.offlineLogOutThatThrows.perform(service: service, user: user)
+        #expect(resilient.clearCache())
+        offline.withLock { $0 = true }
+
+        await #expect(throws: (any Error).self) {
+            try await resilient.customerInfo()
+        }
+        #expect(store.value(.lastKnownEntitlement) == nil)
     }
 
     @Test("An already-anonymous no-op logout does not invalidate an active fence")

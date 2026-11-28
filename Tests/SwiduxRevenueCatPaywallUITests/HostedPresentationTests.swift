@@ -17,12 +17,15 @@ import AppKit
 struct HostedMacPresentationTests {
     @Test("An initial customer-center request opens through Swidux and clears once")
     func initialCustomerCenterRequestOpensThenClears() async throws {
-        let recorder = HostedActionRecorder()
+        let observer = PaywallState.makeObserver(
+            from: PaywallState(isPresented: true, isCustomerCenterPresented: true)
+        )
+        var actions: [PaywallAction] = []
         let rootView = Color.clear
             .frame(width: 320, height: 240)
-            .revenueCatPaywallAndCustomerCenter(
-                state: PaywallState(isPresented: true, isCustomerCenterPresented: true),
-                onAction: recorder.record
+            .revenueCatPaywall(
+                state: observer,
+                onAction: { actions.append($0) }
             )
         let controller = NSHostingController(rootView: rootView)
         let window = NSWindow(
@@ -35,11 +38,11 @@ struct HostedMacPresentationTests {
         window.orderFront(nil)
         defer { window.close() }
 
-        try await waitUntil { recorder.events.count == 2 && window.attachedSheet != nil }
+        try await waitUntil { actions.count == 2 && window.attachedSheet != nil }
 
-        #expect(recorder.events == [.openManageSubscriptions, .dismissCustomerCenter])
+        #expect(actions == [.openManageSubscriptions, .dismissCustomerCenter])
         try await Task.sleep(for: .milliseconds(100))
-        #expect(recorder.events == [.openManageSubscriptions, .dismissCustomerCenter])
+        #expect(actions == [.openManageSubscriptions, .dismissCustomerCenter])
     }
 }
 #elseif os(iOS)
@@ -49,19 +52,18 @@ import UIKit
 @Suite("Hosted iOS presentation", .serialized)
 @MainActor
 struct HostedIOSPresentationTests {
-    @Test("An initial two-flag state presents only the paywall")
+    @Test("An initial two-flag state presents only the paywall via PaywallStateObserver")
     func initialTwoFlagStateKeepsPaywallExclusive() async throws {
-        RevenueCatPaywall.configure(
-            apiKey: "appl_test_api_key",
-            purchasesAreCompletedBy: .myApp,
-            storeKitVersion: .storeKit2
+        RevenueCatPaywall.configure(apiKey: "appl_test_api_key")
+        let observer = PaywallState.makeObserver(
+            from: PaywallState(isPresented: true, isCustomerCenterPresented: true)
         )
-        let recorder = HostedActionRecorder()
+        var actions: [PaywallAction] = []
         let controller = UIHostingController(
             rootView: Color.clear
-                .revenueCatPaywallAndCustomerCenter(
-                    state: PaywallState(isPresented: true, isCustomerCenterPresented: true),
-                    onAction: recorder.record
+                .revenueCatPaywall(
+                    state: observer,
+                    onAction: { actions.append($0) }
                 )
         )
         let window = UIWindow(frame: UIScreen.main.bounds)
@@ -70,27 +72,24 @@ struct HostedIOSPresentationTests {
         defer { window.isHidden = true }
 
         try await waitUntil {
-            controller.presentedViewController != nil && recorder.events == [.dismissCustomerCenter]
+            controller.presentedViewController != nil && actions == [.dismissCustomerCenter]
         }
 
         #expect(controller.presentedViewController?.modalPresentationStyle == .overFullScreen)
-        #expect(recorder.events == [.dismissCustomerCenter])
+        #expect(actions == [.dismissCustomerCenter])
         try await Task.sleep(for: .milliseconds(100))
-        #expect(recorder.events == [.dismissCustomerCenter])
+        #expect(actions == [.dismissCustomerCenter])
     }
 
     @Test("A hard paywall sheet disables interactive dismissal")
     func hardPaywallSheetDisablesInteractiveDismissal() async throws {
-        RevenueCatPaywall.configure(
-            apiKey: "appl_test_api_key",
-            purchasesAreCompletedBy: .myApp,
-            storeKitVersion: .storeKit2
-        )
+        RevenueCatPaywall.configure(apiKey: "appl_test_api_key")
         let controller = UIHostingController(
             rootView: Color.clear.revenueCatPaywall(
-                isPresented: .constant(true),
+                state: PaywallState(isPresented: true),
                 displayCloseButton: false,
-                presentationStyle: .sheet
+                presentationStyle: .sheet,
+                onAction: { _ in }
             )
         )
         let window = UIWindow(frame: UIScreen.main.bounds)
@@ -139,7 +138,11 @@ private struct SizeClassToggleHost: View {
 
     var body: some View {
         StateIdentityProbe(observedToken: observedToken)
-            .revenueCatPaywall(isPresented: .constant(false), presentationStyle: .automatic)
+            .revenueCatPaywall(
+                state: PaywallState(),
+                presentationStyle: .automatic,
+                onAction: { _ in }
+            )
             .environment(\.horizontalSizeClass, sizeClass)
             .onAppear {
                 observedToken.toggleSizeClass = {
@@ -166,28 +169,6 @@ private struct StateIdentityProbe: View {
     }
 }
 #endif
-
-private enum HostedAction: Equatable {
-    case openManageSubscriptions
-    case dismissCustomerCenter
-    case other
-}
-
-@MainActor
-private final class HostedActionRecorder {
-    private(set) var events: [HostedAction] = []
-
-    func record(_ action: PaywallAction) {
-        switch action {
-        case .openManageSubscriptions:
-            events.append(.openManageSubscriptions)
-        case .dismissCustomerCenter:
-            events.append(.dismissCustomerCenter)
-        default:
-            events.append(.other)
-        }
-    }
-}
 
 @MainActor
 private func waitUntil(

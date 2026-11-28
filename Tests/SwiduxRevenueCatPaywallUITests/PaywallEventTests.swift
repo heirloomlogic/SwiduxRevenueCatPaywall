@@ -86,16 +86,11 @@ struct PaywallEventTests {
     func failureMapsNSErrorFields() {
         let error = NSError(domain: "StoreKitError", code: 19, userInfo: [NSLocalizedDescriptionKey: "Payment failed"])
 
-        #expect(
-            RevenueCatPaywallEvent.purchaseFailed(error)
-                == .purchaseFailed(
-                    RevenueCatPaywallFailure(domain: "StoreKitError", code: 19, message: "Payment failed"))
-        )
-        #expect(
-            RevenueCatPaywallEvent.restoreFailed(error)
-                == .restoreFailed(
-                    RevenueCatPaywallFailure(domain: "StoreKitError", code: 19, message: "Payment failed"))
-        )
+        let failure = RevenueCatPaywallFailure(domain: "StoreKitError", code: 19, message: "Payment failed")
+        #expect(RevenueCatPaywallEvent.purchaseFailed(error) == .purchaseFailed(failure))
+        #expect(RevenueCatPaywallEvent.restoreFailed(error) == .restoreFailed(failure))
+        #expect(failure.localizedDescription == "Payment failed")
+        #expect(Set([RevenueCatPaywallEvent.purchaseFailed(error)]).contains(.purchaseFailed(failure)))
     }
 }
 

@@ -126,8 +126,21 @@ struct RevenueCatPaywallAndCustomerCenterModifierTests {
         #expect(modifier.placementIdentifier == nil)
     }
 
-    @Test("Automatic presentation uses the platform default")
+    @Test("Empty or whitespace requestedReason is not forwarded as a placement")
+    func emptyRequestedReasonProducesNoPlacement() {
+        let modifier = RevenueCatPaywallAndCustomerCenterModifier(
+            state: PaywallState(isPresented: true, requestedReason: "   "),
+            offeringIdentifier: nil,
+            displayCloseButton: true,
+            onAction: { _ in }
+        )
+
+        #expect(modifier.placementIdentifier == nil)
+    }
+
+    @Test("Automatic presentation uses the platform default and conforms to Hashable")
     func automaticPresentationUsesPlatformDefault() {
+        #expect(Set([RevenueCatPaywallPresentationStyle.automatic, .sheet]).count == 2)
         #if os(iOS)
         #expect(RevenueCatPaywallPresentationStyle.automatic.resolved(horizontalSizeClass: .compact) == .fullScreen)
         #expect(RevenueCatPaywallPresentationStyle.automatic.resolved(horizontalSizeClass: .regular) == .sheet)

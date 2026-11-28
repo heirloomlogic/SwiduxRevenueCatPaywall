@@ -60,15 +60,36 @@ struct ResolvedOfferingPaywallView: View {
         self.onRestoreCompleted = onRestoreCompleted
         self.onRequestDismiss = onRequestDismiss
         _resolution = State(
-            initialValue: Self.cachedResolution(
+            initialValue: Self.initialResolution(
                 offeringIdentifier: offeringIdentifier,
                 placementIdentifier: placementIdentifier
-            ) ?? .loading
+            )
         )
     }
 
     var body: some View {
-        paywall
+        resolvedContent
+            .task(id: resolutionRequest) {
+                guard offeringIdentifier != nil || placementIdentifier != nil else {
+                    resolution = .currentOffering
+                    return
+                }
+                if let cached = Self.cachedResolution(
+                    offeringIdentifier: offeringIdentifier,
+                    placementIdentifier: placementIdentifier
+                ) {
+                    resolution = cached
+                    return
+                }
+                resolution = .loading
+                let resolved = await Self.resolve(
+                    offeringIdentifier: offeringIdentifier,
+                    placementIdentifier: placementIdentifier
+                )
+                // A superseded fetch must not overwrite the newer identifier's resolution.
+                guard !Task.isCancelled else { return }
+                resolution = resolved
+            }
             .onPurchaseCompleted { transaction, customerInfo in
                 onEvent?(.purchaseCompleted(transaction: transaction, customerInfo: customerInfo))
             }
@@ -76,10 +97,24 @@ struct ResolvedOfferingPaywallView: View {
             .onPurchaseFailure { onEvent?(.purchaseFailed($0)) }
             .onRestoreCompleted { customerInfo in
                 onEvent?(.restoreCompleted(customerInfo: customerInfo))
-                onRestoreCompleted?()
+                if Self.restoreReportedActiveEntitlement(customerInfo) {
+                    onRestoreCompleted?()
+                }
             }
             .onRestoreFailure { onEvent?(.restoreFailed($0)) }
             #if os(macOS)
+        .background {
+            if displayCloseButton {
+                Button("") {
+                    onRequestDismiss?()
+                }
+                .keyboardShortcut(.cancelAction)
+                .labelsHidden()
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
+        }
         .onExitCommand {
             Self.handleExitCommand(
                 displayCloseButton: displayCloseButton,
@@ -90,44 +125,27 @@ struct ResolvedOfferingPaywallView: View {
     }
 
     @ViewBuilder
-    private var paywall: some View {
-        let handlers = Self.handlers(purchaseLogic: purchaseLogic)
-        if offeringIdentifier != nil || placementIdentifier != nil {
-            resolvedContent
-                .task(id: resolutionRequest) {
-                    if let cached = Self.cachedResolution(
-                        offeringIdentifier: offeringIdentifier,
-                        placementIdentifier: placementIdentifier
-                    ) {
-                        resolution = cached
-                        return
-                    }
-                    resolution = .loading
-                    let resolved = await Self.resolve(
-                        offeringIdentifier: offeringIdentifier,
-                        placementIdentifier: placementIdentifier
-                    )
-                    // A superseded fetch must not overwrite the newer identifier's resolution.
-                    guard !Task.isCancelled else { return }
-                    resolution = resolved
-                }
-        } else {
-            PaywallView(
-                fonts: fonts,
-                displayCloseButton: displayCloseButton,
-                performPurchase: handlers.purchase,
-                performRestore: handlers.restore
-            )
-        }
-    }
-
-    @ViewBuilder
     private var resolvedContent: some View {
         switch resolution {
         case .loading:
-            ProgressView()
-                .accessibilityLabel(Text("Loading subscription options"))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ZStack(alignment: .topTrailing) {
+                ProgressView()
+                    .accessibilityLabel(Text("Loading subscription options"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if displayCloseButton, let onRequestDismiss {
+                    Button {
+                        onRequestDismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title2)
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Close"))
+                    .padding()
+                }
+            }
         case .resolved(let offering):
             let handlers = Self.handlers(purchaseLogic: purchaseLogic)
             PaywallView(
@@ -137,6 +155,9 @@ struct ResolvedOfferingPaywallView: View {
                 performPurchase: handlers.purchase,
                 performRestore: handlers.restore
             )
+            // PaywallView latches its initial `offering` in `@State`, so changing between cached
+            // offerings must give it a distinct structural identity.
+            .id(offering.identifier)
         case .currentOffering:
             let handlers = Self.handlers(purchaseLogic: purchaseLogic)
             PaywallView(
@@ -145,17 +166,27 @@ struct ResolvedOfferingPaywallView: View {
                 performPurchase: handlers.purchase,
                 performRestore: handlers.restore
             )
+            .id(resolutionRequest)
         }
+    }
+
+    static func restoreReportedActiveEntitlement(_ customerInfo: CustomerInfo) -> Bool {
+        customerInfo.entitlements.verification != .failed && !customerInfo.entitlements.active.isEmpty
     }
 
     private static func handlers(
         purchaseLogic: RevenueCatPaywallPurchaseLogic?
     ) -> ObserverModePaywallHandlers {
-        let completedBy = Purchases.isConfigured ? Purchases.shared.purchasesAreCompletedBy : .revenueCat
-        return ObserverModePaywallAdapter.handlers(for: completedBy, purchaseLogic: purchaseLogic)
+        let isConfigured = Purchases.isConfigured
+        let completedBy = isConfigured ? Purchases.shared.purchasesAreCompletedBy : .revenueCat
+        return ObserverModePaywallAdapter.handlers(
+            for: completedBy,
+            purchaseLogic: purchaseLogic,
+            isConfigured: isConfigured
+        )
     }
 
-    private struct ResolutionRequest: Equatable {
+    private struct ResolutionRequest: Equatable, Hashable {
         let offeringIdentifier: String?
         let placementIdentifier: String?
     }
@@ -168,18 +199,43 @@ struct ResolvedOfferingPaywallView: View {
         )
     }
 
+    private static func initialResolution(
+        offeringIdentifier: String?,
+        placementIdentifier: String?
+    ) -> Resolution {
+        guard offeringIdentifier != nil || placementIdentifier != nil else {
+            return .currentOffering
+        }
+        return cachedResolution(
+            offeringIdentifier: offeringIdentifier,
+            placementIdentifier: placementIdentifier
+        ) ?? .loading
+    }
+
     private static func cachedResolution(
         offeringIdentifier: String?,
         placementIdentifier: String?
     ) -> Resolution? {
         guard Purchases.isConfigured, let offerings = Purchases.shared.cachedOfferings else { return nil }
+        return cachedResolution(
+            in: offerings,
+            offeringIdentifier: offeringIdentifier,
+            placementIdentifier: placementIdentifier
+        )
+    }
+
+    static func cachedResolution(
+        in offerings: Offerings,
+        offeringIdentifier: String?,
+        placementIdentifier: String?
+    ) -> Resolution? {
         if let offeringIdentifier,
             let offering = offerings.offering(identifier: offeringIdentifier)
         {
             return .resolved(offering)
         }
         if offeringIdentifier == nil, let placementIdentifier,
-            let offering = offerings.currentOffering(forPlacement: placementIdentifier)
+            let offering = offerings.currentOffering(forPlacement: placementIdentifier) ?? offerings.current
         {
             return .resolved(offering)
         }
@@ -209,6 +265,9 @@ struct ResolvedOfferingPaywallView: View {
         } catch {
             if let offeringIdentifier {
                 return resolution(from: .failure(error), identifier: offeringIdentifier)
+            }
+            if let placementIdentifier {
+                logFetchFailure(error, kind: "placement", identifier: placementIdentifier)
             }
             return .currentOffering
         }
@@ -247,19 +306,23 @@ struct ResolvedOfferingPaywallView: View {
                 """
             )
         case .failure(let error):
-            // The domain and code identify the failure publicly; the description stays private
-            // because RevenueCat embeds request paths, which carry the app user ID.
-            let nsError = error as NSError
-            logger.warning(
-                """
-                Fetching RevenueCat offering '\(identifier, privacy: .public)' failed \
-                (\(nsError.domain, privacy: .public) \(nsError.code, privacy: .public): \
-                \(nsError.localizedDescription, privacy: .private)); presenting the current \
-                offering instead.
-                """
-            )
+            logFetchFailure(error, kind: "offering", identifier: identifier)
         }
         return .currentOffering
+    }
+
+    private static func logFetchFailure(_ error: any Error, kind: String, identifier: String) {
+        // The domain and code identify the failure publicly; the description stays private
+        // because RevenueCat embeds request paths, which carry the app user ID.
+        let nsError = error as NSError
+        logger.warning(
+            """
+            Fetching RevenueCat \(kind, privacy: .public) '\(identifier, privacy: .public)' failed \
+            (\(nsError.domain, privacy: .public) \(nsError.code, privacy: .public): \
+            \(nsError.localizedDescription, privacy: .private)); presenting the current \
+            offering instead.
+            """
+        )
     }
 
     #if os(macOS)
@@ -279,6 +342,9 @@ struct ResolvedOfferingPaywallView: View {
 struct RevenueCatPaywallSheetModifier: ViewModifier {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    /// Latches the resolved style when a presentation starts so a size-class change neither
+    /// alters `content`'s structural identity nor swaps modals mid-presentation.
+    @State private var presentedKind: RevenueCatPaywallPresentationKind?
     #endif
     @Binding var isPresented: Bool
     let offeringIdentifier: String?
@@ -293,16 +359,54 @@ struct RevenueCatPaywallSheetModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(iOS)
-        switch presentationStyle.resolved(horizontalSizeClass: horizontalSizeClass) {
-        case .sheet:
-            content.sheet(isPresented: $isPresented, onDismiss: onDismiss) { paywall }
-        case .fullScreen:
-            content.fullScreenCover(isPresented: $isPresented, onDismiss: onDismiss) { paywall }
-        }
+        // Keeping `.sheet` on a background anchor separates it from a sibling `.sheet` such as
+        // `RevenueCatCustomerCenterSheetModifier` while keeping `content` in one structural branch
+        // across `horizontalSizeClass` changes.
+        content
+            .background {
+                Color.clear
+                    .sheet(isPresented: sheetBinding, onDismiss: handleDismiss) { paywall }
+            }
+            .fullScreenCover(isPresented: fullScreenBinding, onDismiss: handleDismiss) { paywall }
+            .onAppear {
+                if isPresented, presentedKind == nil {
+                    presentedKind = presentationStyle.resolved(horizontalSizeClass: horizontalSizeClass)
+                }
+            }
+            .onChange(of: isPresented) { _, presented in
+                if presented {
+                    presentedKind = presentationStyle.resolved(horizontalSizeClass: horizontalSizeClass)
+                }
+            }
         #else
         content.sheet(isPresented: $isPresented, onDismiss: onDismiss) { paywall }
         #endif
     }
+
+    #if os(iOS)
+    private var activeKind: RevenueCatPaywallPresentationKind {
+        presentedKind ?? presentationStyle.resolved(horizontalSizeClass: horizontalSizeClass)
+    }
+
+    private var sheetBinding: Binding<Bool> {
+        Binding(
+            get: { isPresented && activeKind == .sheet },
+            set: { newValue in if !newValue { isPresented = false } }
+        )
+    }
+
+    private var fullScreenBinding: Binding<Bool> {
+        Binding(
+            get: { isPresented && activeKind == .fullScreen },
+            set: { newValue in if !newValue { isPresented = false } }
+        )
+    }
+
+    private func handleDismiss() {
+        presentedKind = nil
+        onDismiss?()
+    }
+    #endif
 
     private var paywall: some View {
         ResolvedOfferingPaywallView(
@@ -317,7 +421,8 @@ struct RevenueCatPaywallSheetModifier: ViewModifier {
         )
         #if os(iOS)
         .interactiveDismissDisabled(!displayCloseButton)
-        #else
+        #endif
+        #if os(macOS) || targetEnvironment(macCatalyst)
         .frame(minWidth: 400, minHeight: 600)
         #endif
     }
@@ -331,60 +436,44 @@ struct RevenueCatCustomerCenterSheetModifier: ViewModifier {
     let onDismiss: (() -> Void)?
     var onOpenSubscriptionManagement: (() -> Void)? = nil
 
-    #if os(macOS)
-    @State private var handledPresentation = false
-    #endif
-
     func body(content: Content) -> some View {
         #if os(iOS)
         content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
             CustomerCenterView()
         }
         #else
-        // onChange does not fire for the initial value, so a flag that is already true when the
-        // view appears (state restoration, modifier attached late) is handled in onAppear.
-        content
-            .onAppear {
-                if isPresented { consumePresentation() }
+        // `.task(id:)` handles both an initial `true` value and later transitions outside the
+        // view update pass, and cancels automatically if `isPresented` clears or the view unmounts.
+        content.task(id: isPresented) {
+            guard isPresented else { return }
+            if let onOpenSubscriptionManagement {
+                onOpenSubscriptionManagement()
+            } else {
+                await openSubscriptionManagement()
             }
-            .onChange(of: isPresented) { _, presented in
-                if presented {
-                    consumePresentation()
-                } else {
-                    handledPresentation = false
-                }
-            }
+            guard !Task.isCancelled else { return }
+            isPresented = false
+            onDismiss?()
+        }
         #endif
     }
 
     #if os(macOS)
-    func consumePresentation() {
-        guard !handledPresentation else { return }
-        handledPresentation = true
-        // onAppear/onChange run during view update, where writing `isPresented` back through the
-        // binding is undefined behavior ("Modifying state during view update"). The task keeps
-        // the open, clear, and dismissal callbacks ordered outside the render pass.
-        Task { @MainActor in
-            if let onOpenSubscriptionManagement {
-                onOpenSubscriptionManagement()
-            } else {
-                openSubscriptionManagement()
-            }
-            isPresented = false
-            onDismiss?()
-        }
-    }
-
-    func openSubscriptionManagement() {
+    func openSubscriptionManagement() async {
         guard let appStore = URL(string: "itms-apps://apps.apple.com/account/subscriptions") else {
             return
         }
-        openURL(appStore) { accepted in
-            guard !accepted, let web = URL(string: "https://apps.apple.com/account/subscriptions") else {
-                return
+        let accepted = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            openURL(appStore) { accepted in
+                continuation.resume(returning: accepted)
             }
-            openURL(web)
         }
+        guard !accepted, !Task.isCancelled,
+            let web = URL(string: "https://apps.apple.com/account/subscriptions")
+        else {
+            return
+        }
+        openURL(web)
     }
     #endif
 }
@@ -399,6 +488,18 @@ struct RevenueCatCustomerCenterSheetModifier: ViewModifier {
 /// RevenueCatUI's restore completion, which follows the user's acknowledgement of its success
 /// alert, and for the entitlement stream to report the restored access, whichever comes last.
 struct RevenueCatPaywallAndCustomerCenterModifier: ViewModifier {
+    struct EntitlementPair: Equatable {
+        let isPro: Bool
+        let hasPermanentLicense: Bool
+
+        var isGateSatisfied: Bool { isPro || hasPermanentLicense }
+
+        init(from state: PaywallState) {
+            self.isPro = state.isPro
+            self.hasPermanentLicense = state.hasPermanentLicense
+        }
+    }
+
     let state: PaywallState
     let offeringIdentifier: String?
     let displayCloseButton: Bool
@@ -408,9 +509,20 @@ struct RevenueCatPaywallAndCustomerCenterModifier: ViewModifier {
     let onEvent: RevenueCatPaywallEventHandler?
     let onAction: (PaywallAction) -> Void
 
-    /// Restores RevenueCatUI has reported since the paywall was last presented. A counter rather
-    /// than a flag so a second restore in the same presentation still registers as a change.
+    /// Restores RevenueCatUI has reported with active entitlements since the paywall was last
+    /// presented. A counter rather than a flag so a second restore in the same presentation still
+    /// registers as a change.
     @State private var completedRestores = 0
+    /// Entitlement state when the current paywall presentation began, so an already-entitled user
+    /// browsing for a lifetime license is not dismissed by a restore that added no new entitlement.
+    @State private var entitlementsAtPresentation: EntitlementPair?
+    /// Keeps the last presented placement alive while the dismissal animation clears `requestedReason`.
+    @State private var latchedPlacementIdentifier: String?
+    #if os(iOS)
+    /// Tracks whether the customer-center sheet is currently on screen so an incoming paywall
+    /// request waits for its dismissal to finish instead of colliding in UIKit.
+    @State private var customerCenterSheetMounted = false
+    #endif
 
     init(
         state: PaywallState,
@@ -434,43 +546,78 @@ struct RevenueCatPaywallAndCustomerCenterModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .onAppear {
+                if state.isPresented {
+                    entitlementsAtPresentation = EntitlementPair(from: state)
+                    latchedPlacementIdentifier = placementIdentifier
+                }
+                #if os(iOS)
+                if state.isCustomerCenterPresented && !state.isPresented {
+                    customerCenterSheetMounted = true
+                }
+                #endif
+                let actions = Self.reconcilingActions(
+                    from: PaywallState(),
+                    to: state,
+                    restoreCompleted: completedRestores > 0
+                )
+                guard !actions.isEmpty else { return }
+                Task { @MainActor in
+                    for action in actions {
+                        onAction(action)
+                    }
+                }
+            }
             .modifier(
                 RevenueCatPaywallSheetModifier(
                     isPresented: paywallBinding,
                     offeringIdentifier: offeringIdentifier,
-                    placementIdentifier: placementIdentifier,
+                    placementIdentifier: activePlacementIdentifier,
                     displayCloseButton: displayCloseButton,
                     fonts: fonts,
                     presentationStyle: presentationStyle,
                     purchaseLogic: purchaseLogic,
                     onEvent: onEvent,
-                    onDismiss: nil,
+                    onDismiss: { latchedPlacementIdentifier = nil },
                     onRestoreCompleted: { completedRestores += 1 }
                 )
             )
             .modifier(
                 RevenueCatCustomerCenterSheetModifier(
                     isPresented: customerCenterBinding,
-                    onDismiss: nil,
+                    onDismiss: {
+                        #if os(iOS)
+                        customerCenterSheetMounted = false
+                        #endif
+                    },
                     onOpenSubscriptionManagement: {
                         onAction(.openManageSubscriptions)
                     }
                 )
             )
-            .onAppear {
-                for action in Self.reconcilingActions(
-                    from: PaywallState(),
-                    to: state,
-                    restoreCompleted: false
-                ) {
-                    onAction(action)
+            .onChange(of: completedRestores) { _, count in
+                if count > 0,
+                    Self.closesAfterRestore(state, presentedWith: entitlementsAtPresentation)
+                {
+                    onAction(.dismiss)
                 }
             }
-            .onChange(of: completedRestores) { _, count in
-                if count > 0, Self.closesAfterRestore(state) { onAction(.dismiss) }
-            }
             .onChange(of: state) { old, new in
-                if !new.isPresented { completedRestores = 0 }
+                if !new.isPresented {
+                    completedRestores = 0
+                    entitlementsAtPresentation = nil
+                } else if !old.isPresented {
+                    completedRestores = 0
+                    entitlementsAtPresentation = EntitlementPair(from: new)
+                    latchedPlacementIdentifier = placementIdentifier
+                } else {
+                    latchedPlacementIdentifier = placementIdentifier
+                }
+                #if os(iOS)
+                if new.isCustomerCenterPresented && !new.isPresented {
+                    customerCenterSheetMounted = true
+                }
+                #endif
                 let restoreCompleted = completedRestores > 0
                 for action in Self.reconcilingActions(from: old, to: new, restoreCompleted: restoreCompleted) {
                     onAction(action)
@@ -479,12 +626,32 @@ struct RevenueCatPaywallAndCustomerCenterModifier: ViewModifier {
     }
 
     var placementIdentifier: String? {
-        offeringIdentifier == nil ? state.requestedReason : nil
+        guard offeringIdentifier == nil,
+            let reason = state.requestedReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !reason.isEmpty
+        else {
+            return nil
+        }
+        return reason
+    }
+
+    private var activePlacementIdentifier: String? {
+        state.isPresented ? placementIdentifier : latchedPlacementIdentifier
     }
 
     /// Whether a completed restore should close the paywall given the current state.
     static func closesAfterRestore(_ state: PaywallState) -> Bool {
-        state.isPresented && state.isGateSatisfied
+        closesAfterRestore(state, presentedWith: nil)
+    }
+
+    static func closesAfterRestore(
+        _ state: PaywallState,
+        presentedWith initial: EntitlementPair?
+    ) -> Bool {
+        guard state.isPresented, state.isGateSatisfied else { return false }
+        guard let initial, initial.isGateSatisfied else { return true }
+        return (state.isPro && !initial.isPro)
+            || (state.hasPermanentLicense && !initial.hasPermanentLicense)
     }
 
     /// Actions that bring presentation back in line with a state transition.
@@ -505,7 +672,9 @@ struct RevenueCatPaywallAndCustomerCenterModifier: ViewModifier {
         restoreCompleted: Bool
     ) -> [PaywallAction] {
         var actions: [PaywallAction] = []
-        if restoreCompleted, new.isPresented, new.isGateSatisfied, !old.isGateSatisfied {
+        let gainedNewEntitlement =
+            (new.isPro && !old.isPro) || (new.hasPermanentLicense && !old.hasPermanentLicense)
+        if restoreCompleted, new.isPresented, new.isGateSatisfied, gainedNewEntitlement {
             actions.append(.dismiss)
         }
         #if os(iOS)
@@ -520,7 +689,13 @@ struct RevenueCatPaywallAndCustomerCenterModifier: ViewModifier {
 
     var paywallBinding: Binding<Bool> {
         Binding(
-            get: { state.isPresented },
+            get: {
+                #if os(iOS)
+                state.isPresented && !customerCenterSheetMounted
+                #else
+                state.isPresented
+                #endif
+            },
             set: { newValue in if !newValue { onAction(.dismiss) } }
         )
     }
@@ -595,7 +770,7 @@ extension View {
         )
     }
 
-    /// Attaches the RevenueCat customer center as a platform-appropriate sheet.
+    /// Attaches the RevenueCat customer center using a platform-appropriate presentation.
     ///
     /// On iOS, presents `RevenueCatUI.CustomerCenterView` in a `sheet`. On macOS, opens
     /// `itms-apps://apps.apple.com/account/subscriptions` in App Store (falling back to the

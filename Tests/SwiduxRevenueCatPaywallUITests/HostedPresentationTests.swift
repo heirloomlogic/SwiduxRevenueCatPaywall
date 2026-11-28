@@ -102,6 +102,68 @@ struct HostedIOSPresentationTests {
 
         #expect(controller.presentedViewController?.isModalInPresentation == true)
     }
+
+    @Test("Changing horizontalSizeClass under .automatic preserves host content state")
+    func sizeClassChangePreservesHostState() async throws {
+        let observedToken = SizeClassStateBox()
+        let host = SizeClassToggleHost(observedToken: observedToken)
+        let controller = UIHostingController(rootView: host)
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        try await waitUntil { observedToken.firstToken != nil }
+        let initialToken = try #require(observedToken.firstToken)
+        observedToken.toggleSizeClass?()
+        try await waitUntil { observedToken.sizeClassChanges == 1 }
+
+        #expect(
+            observedToken.latestToken == initialToken,
+            "Flipping horizontalSizeClass must not reset host @State."
+        )
+    }
+}
+
+@MainActor
+private final class SizeClassStateBox {
+    var firstToken: UUID?
+    var latestToken: UUID?
+    var sizeClassChanges = 0
+    var toggleSizeClass: (() -> Void)?
+}
+
+private struct SizeClassToggleHost: View {
+    let observedToken: SizeClassStateBox
+    @State private var sizeClass: UserInterfaceSizeClass = .compact
+
+    var body: some View {
+        StateIdentityProbe(observedToken: observedToken)
+            .revenueCatPaywall(isPresented: .constant(false), presentationStyle: .automatic)
+            .environment(\.horizontalSizeClass, sizeClass)
+            .onAppear {
+                observedToken.toggleSizeClass = {
+                    sizeClass = (sizeClass == .compact) ? .regular : .compact
+                    observedToken.sizeClassChanges += 1
+                }
+            }
+    }
+}
+
+private struct StateIdentityProbe: View {
+    let observedToken: SizeClassStateBox
+    @State private var token = UUID()
+
+    var body: some View {
+        Color.clear
+            .onAppear {
+                if observedToken.firstToken == nil { observedToken.firstToken = token }
+                observedToken.latestToken = token
+            }
+            .onChange(of: token) { _, newValue in
+                observedToken.latestToken = newValue
+            }
+    }
 }
 #endif
 

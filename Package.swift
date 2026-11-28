@@ -14,11 +14,11 @@ let package = Package(
         .library(name: "SwiduxRevenueCatPaywallUI", targets: ["SwiduxRevenueCatPaywallUI"]),
     ],
     dependencies: [
-        // 1.10.0 is the published Swidux version pinned and exercised by this package.
-        .package(url: "https://github.com/HeirloomLogic/Swidux", from: "1.10.0"),
+        // TODO(2.0): switch to `from: "2.0.0"` once Swidux 2.0.0 is tagged.
+        .package(url: "https://github.com/HeirloomLogic/Swidux", branch: "main"),
         // 5.90.1 stopped the SDK from delivering a previous user's CustomerInfo after an identity
-        // change (RevenueCat/purchases-ios#7758). Below it, `RevenueCatPaywall.logIn` can race a
-        // stale anonymous fetch and report a paying user as free.
+        // change (RevenueCat/purchases-ios#7758). Below it, `logIn` can race a stale anonymous
+        // fetch and report a paying user as free.
         .package(url: "https://github.com/RevenueCat/purchases-ios-spm", from: "5.90.1"),
     ],
     targets: [
@@ -27,7 +27,8 @@ let package = Package(
             dependencies: [
                 .product(name: "SwiduxPaywall", package: "Swidux"),
                 .product(name: "RevenueCat", package: "purchases-ios-spm"),
-            ]
+            ],
+            swiftSettings: [.enableUpcomingFeature("InternalImportsByDefault")]
         ),
         .target(
             name: "SwiduxRevenueCatPaywallUI",
@@ -36,7 +37,8 @@ let package = Package(
                 .product(name: "SwiduxPaywall", package: "Swidux"),
                 .product(name: "RevenueCat", package: "purchases-ios-spm"),
                 .product(name: "RevenueCatUI", package: "purchases-ios-spm"),
-            ]
+            ],
+            swiftSettings: [.enableUpcomingFeature("InternalImportsByDefault")]
         ),
         .testTarget(
             name: "SwiduxRevenueCatPaywallTests",
@@ -71,8 +73,7 @@ let package = Package(
 //
 // `#filePath` anchors the lookup to this manifest's directory, independent of the current
 // working directory. Attaching the plugin here, after the package is constructed, keeps the
-// target list above free of gating noise. Only library and test targets opt into Persnoop;
-// later executable, macro, and system-library targets do not inherit it.
+// target list above free of gating noise.
 //
 // Toggling the sentinel on an already-evaluated package requires `swift package purge-cache`:
 // SwiftPM caches the evaluated manifest keyed on its source text alone, so a gate that reads
@@ -83,8 +84,8 @@ let devSentinel = packageDir.appendingPathComponent(".dev-tooling").path
 
 if FileManager.default.fileExists(atPath: devSentinel) {
     package.dependencies += [
-        .package(url: "https://github.com/HeirloomLogic/Persnicket", from: "2.0.0"),
-        .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.5.0"),
+        .package(url: "https://github.com/apple/swift-docc-plugin", exact: "1.5.0"),
+        .package(url: "https://github.com/HeirloomLogic/Persnicket", exact: "2.2.0"),
     ]
     for target in package.targets where target.type == .regular || target.type == .test {
         target.plugins = (target.plugins ?? []) + [.plugin(name: "Persnoop", package: "Persnicket")]

@@ -1,13 +1,13 @@
 {
-  "originHash" : "da2d8f8541902bba3adee474540666502fd09fc8b37101c22a5d7d6598c840d7",
+  "originHash" : "70202c75b8e518ea0032a69139e0f66f352cec911dcd1f7180ca9598d3e5a2ed",
   "pins" : [
     {
       "identity" : "persnicket",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/HeirloomLogic/Persnicket",
       "state" : {
-        "revision" : "f87825b002519a55ea911e497d5a3cf60d6f1805",
-        "version" : "2.1.0"
+        "revision" : "06bda7e73c3e4d1358f1e612225716bfaf17cca6",
+        "version" : "2.2.0"
       }
     },
     {
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/HeirloomLogic/Swidux",
       "state" : {
-        "revision" : "8f4a5579ff9de8efebc511d5d14690dad1f6e0af",
-        "version" : "1.10.0"
+        "branch" : "main",
+        "revision" : "dc4bea1a7b47d5ceb2f0b17c2741460db15e7b6b"
       }
     },
     {

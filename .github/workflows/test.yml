@@ -9,6 +9,7 @@ on:
   pull_request:
     branches:
       - "**"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -42,7 +43,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
-          key: spm-test-macos-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.resolved') }}
+          key: spm-test-macos-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
             spm-test-macos-${{ env.DEVELOPER_DIR }}-
 
@@ -70,7 +71,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/DerivedData/SourcePackages
-          key: spm-test-ios-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.resolved') }}
+          key: spm-test-ios-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
             spm-test-ios-${{ env.DEVELOPER_DIR }}-
 
@@ -78,7 +79,6 @@ jobs:
         run: |
           xcodebuild test \
             -skipMacroValidation \
-            -skipPackagePluginValidation \
             -scheme SwiduxRevenueCatPaywall-Package \
             -destination 'platform=iOS Simulator,name=iPhone 17' \
             -derivedDataPath .build/DerivedData

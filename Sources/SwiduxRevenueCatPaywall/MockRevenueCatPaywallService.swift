@@ -29,8 +29,8 @@ import Synchronization
 /// latency, better suited to vendor-free previews and development builds), this mock offers a
 /// synchronous ``send(_:)``, arbitrary injected errors, ``finish()``, and delivery of repeated
 /// identical snapshots — `SimulatedPaywallService` drops a change that equals the current state.
-/// `MockPaywallService` in SwiduxPaywall differs again: its stream finishes immediately after the
-/// initial yield, so it cannot drive entitlement transitions over time.
+/// `MockPaywallService` in SwiduxPaywall differs again: its stream finishes immediately without
+/// yielding any snapshots, so it cannot drive entitlement transitions over time.
 ///
 /// - Note: Thread-safe. State lives behind a `Synchronization.Mutex`, so the type is checked
 ///   `Sendable` and can be shared across actors in tests and previews.
@@ -54,6 +54,10 @@ public final class MockRevenueCatPaywallService: PaywallService, Sendable {
         self.state = Mutex(
             State(current: EntitlementSnapshot(isPro: isPro, hasPermanentLicense: hasPermanentLicense))
         )
+    }
+
+    deinit {
+        finish()
     }
 
     /// Error thrown by ``customerInfo()`` while set. `nil` (the default) means success.

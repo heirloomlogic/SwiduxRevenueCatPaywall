@@ -59,6 +59,13 @@ public struct RevenueCatPaywallService: PaywallService {
         permanentLicenseEntitlementID: String?,
         identityGate: RevenueCatIdentityOperationGate
     ) {
+        if let problem = Self.entitlementIDProblem(
+            entitlementID: entitlementID,
+            permanentLicenseEntitlementID: permanentLicenseEntitlementID
+        ) {
+            logger.fault("RevenueCatPaywallService.init: \(problem, privacy: .public)")
+            assertionFailure("RevenueCatPaywallService.init: \(problem)")
+        }
         self.entitlementID = entitlementID
         self.permanentLicenseEntitlementID = permanentLicenseEntitlementID
         self.identityGate = identityGate
@@ -183,6 +190,7 @@ public struct RevenueCatPaywallService: PaywallService {
         let purchases = Purchases.shared
         return try await fencedSnapshot(
             appUserID: { purchases.appUserID },
+            nonLiveSource: .live,
             fetch: { try await purchases.restorePurchases() }
         )
     }
@@ -211,7 +219,7 @@ public struct RevenueCatPaywallService: PaywallService {
         cachedCustomerInfo: () -> CustomerInfo?,
         operation: () async throws -> CustomerInfo
     ) async throws(RevenueCatPaywallIdentityError) -> RevenueCatPaywallIdentityResult {
-        await identityGate.acquire()
+        await identityGate.acquire(advancingGeneration: false)
         defer { identityGate.release() }
         let identityBefore = currentIdentity()
         guard identityBefore != .anonymous else {
@@ -227,6 +235,7 @@ public struct RevenueCatPaywallService: PaywallService {
                 identityChanged: false
             )
         }
+        identityGate.advanceGeneration()
         return try await performIdentityOperation(
             .logOut,
             identityBefore: identityBefore,
@@ -239,12 +248,22 @@ public struct RevenueCatPaywallService: PaywallService {
     /// the one active when it started.
     func fencedSnapshot(
         appUserID: @escaping @Sendable () -> String,
+        nonLiveSource: EntitlementSnapshot.Source = .cache,
         fetch: @Sendable () async throws -> CustomerInfo
     ) async throws -> EntitlementSnapshot {
-        let fence = await identityGate.idleFence(appUserID: appUserID)
-        let info = try await fetch()
+        guard let fence = await identityGate.idleFence(appUserID: appUserID) else {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+        let info: CustomerInfo
+        do {
+            info = try await fetch()
+        } catch {
+            guard fence.holds else { throw RevenueCatPaywallError.identityChanged }
+            throw error
+        }
         guard fence.holds else { throw RevenueCatPaywallError.identityChanged }
-        return try snapshot(from: info, nonLiveSource: .cache)
+        return try snapshot(from: info, nonLiveSource: nonLiveSource)
     }
 
     @MainActor
@@ -256,12 +275,16 @@ public struct RevenueCatPaywallService: PaywallService {
     ) async throws(RevenueCatPaywallIdentityError) -> RevenueCatPaywallIdentityResult {
         do {
             let info = try await operation()
-            let snapshot = try snapshot(from: info, nonLiveSource: .cache)
             let identityAfter = currentIdentity()
+            let identityChanged = identityBefore != identityAfter
+            let snapshot = try snapshot(
+                from: info,
+                nonLiveSource: identityChanged ? .live : .cache
+            )
             return RevenueCatPaywallIdentityResult(
                 identity: identityAfter,
                 snapshot: snapshot,
-                identityChanged: identityBefore != identityAfter
+                identityChanged: identityChanged
             )
         } catch {
             throw RevenueCatPaywallIdentityError(
@@ -295,14 +318,15 @@ public struct RevenueCatPaywallService: PaywallService {
             return .networkUnavailable
         case .signatureVerificationFailed:
             return .verificationFailed
-        case .configurationError, .invalidCredentialsError:
+        case .configurationError, .invalidCredentialsError, .unsupportedError,
+            .featureNotAvailableInCustomEntitlementsComputationMode:
             return .configuration
         default:
             return .providerFailure
         }
     }
 
-    private static var isConfigured: Bool {
+    static var isConfigured: Bool {
         guard Purchases.isConfigured else {
             logConfigurationFaultOnce()
             return false
@@ -310,7 +334,7 @@ public struct RevenueCatPaywallService: PaywallService {
         return true
     }
 
-    private static func requireConfiguration() throws(RevenueCatPaywallError) {
+    static func requireConfiguration() throws(RevenueCatPaywallError) {
         guard isConfigured else { throw .notConfigured }
     }
 
@@ -327,6 +351,21 @@ public struct RevenueCatPaywallService: PaywallService {
             RevenueCatPaywall.configure(apiKey:) before retrying.
             """
         )
+    }
+
+    static func entitlementIDProblem(
+        entitlementID: String,
+        permanentLicenseEntitlementID: String?
+    ) -> String? {
+        if entitlementID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "entitlementID must not be empty or whitespace-only."
+        }
+        if let permanentLicenseEntitlementID,
+            permanentLicenseEntitlementID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return "permanentLicenseEntitlementID must be nil or a non-empty identifier."
+        }
+        return nil
     }
 
     func snapshot(
@@ -358,7 +397,10 @@ public struct RevenueCatPaywallService: PaywallService {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task {
                 subscriptions: while !Task.isCancelled {
-                    let fence = await identityGate.idleFence(appUserID: appUserID)
+                    guard let fence = await identityGate.idleFence(appUserID: appUserID) else {
+                        break
+                    }
+                    guard !Task.isCancelled else { break }
                     var isFirstValue = true
                     // Leaving this loop releases the upstream stream, which ends RevenueCat's
                     // subscription and discards whatever it still buffers.
@@ -367,8 +409,10 @@ public struct RevenueCatPaywallService: PaywallService {
                         // RevenueCat starts every subscription by replaying the customer info it
                         // last sent, which an identity change does not replace. An offline logout
                         // leaves the previous user's info there.
+                        let nonLiveSource: EntitlementSnapshot.Source
                         if isFirstValue {
                             isFirstValue = false
+                            nonLiveSource = .cacheSeed
                             guard
                                 describesCustomer(
                                     info,
@@ -376,23 +420,48 @@ public struct RevenueCatPaywallService: PaywallService {
                                     cachedCustomerInfo: cachedCustomerInfo
                                 )
                             else { continue }
+                        } else {
+                            // Subsequent stream emissions are live SDK updates during this session.
+                            // Labelling them `.live` avoids device clock skew causing PaywallPlugin
+                            // to drop post-refresh stream updates as `.cacheSeed`.
+                            nonLiveSource = .live
                         }
                         guard
                             let snapshot = try? makeSnapshot(
                                 from: info,
                                 entitlementID: entitlementID,
                                 permanentLicenseEntitlementID: permanentLicenseEntitlementID,
-                                nonLiveSource: .cacheSeed
+                                nonLiveSource: nonLiveSource
                             )
                         else { continue }
-                        continuation.yield(snapshot)
+                        if await !yieldIfFenceHolds(
+                            fence: fence,
+                            snapshot: snapshot,
+                            to: continuation
+                        ) {
+                            continue subscriptions
+                        }
                     }
+                    if !fence.holds, !Task.isCancelled { continue subscriptions }
                     break
                 }
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    /// Re-checks `fence.holds` on `@MainActor` (where package identity operations advance the gate)
+    /// right before yielding, closing the TOCTOU window between mapping and delivery.
+    @MainActor
+    private static func yieldIfFenceHolds(
+        fence: RevenueCatIdentityOperationGate.Fence,
+        snapshot: EntitlementSnapshot,
+        to continuation: AsyncStream<EntitlementSnapshot>.Continuation
+    ) -> Bool {
+        guard fence.holds else { return false }
+        continuation.yield(snapshot)
+        return true
     }
 
     /// Whether `info` belongs to the RevenueCat customer that `appUserID` identifies.
@@ -415,8 +484,11 @@ public struct RevenueCatPaywallService: PaywallService {
     ) throws(RevenueCatPaywallError) -> EntitlementSnapshot {
         let pro = info.entitlements[entitlementID]
         let permanentLicense = permanentLicenseEntitlementID.flatMap { info.entitlements[$0] }
-        let verifications = [info.entitlements.verification, pro?.verification, permanentLicense?.verification]
-        guard !verifications.contains(.failed) else {
+        guard
+            info.entitlements.verification != .failed,
+            pro?.verification != .failed,
+            permanentLicense?.verification != .failed
+        else {
             logger.fault(
                 """
                 RevenueCat entitlement signature verification failed; the response is rejected.
@@ -424,7 +496,8 @@ public struct RevenueCatPaywallService: PaywallService {
             )
             throw .verificationFailed
         }
-        let isFresh = abs(info.requestDate.timeIntervalSinceNow) <= liveResponseWindow
+        let isFresh =
+            nonLiveSource == .live || abs(info.requestDate.timeIntervalSinceNow) <= liveResponseWindow
         return EntitlementSnapshot(
             isPro: pro?.isActive == true,
             hasPermanentLicense: permanentLicense?.isActive == true,

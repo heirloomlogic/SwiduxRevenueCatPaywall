@@ -108,6 +108,14 @@ For every `CustomerInfo` the service receives:
 
 Both flags are checked independently against the same `CustomerInfo`. A user with both active subscription and lifetime entitlements gets both flags set. See <doc:EntitlementMapping> for the reasoning behind the truth table.
 
+### Configuration and Identity Types
+
+- ``RevenueCatPaywall`` — Package-level configuration (`configure(...)`, `recordPurchase(_:)`, and SDK mirror enums `LogLevel`, `EntitlementVerification`, `PurchasesCompletedBy`, and `StoreKitVersion`).
+- ``RevenueCatPaywallError`` — Package-owned read/restore/configuration errors (`.notConfigured`, `.verificationFailed`, `.identityChanged`).
+- ``RevenueCatPaywallIdentity`` — Active purchase identity (`.anonymous` or `.appUserID(String)`).
+- ``RevenueCatPaywallIdentityResult`` — Result of ``RevenueCatPaywallService/logIn(appUserID:)`` or ``RevenueCatPaywallService/logOut()``, including `identity`, `snapshot`, and `identityChanged`.
+- ``RevenueCatPaywallIdentityError`` — Typed failure from `logIn` / `logOut`, carrying `operation`, `reason`, `identityBefore`, `identityAfter`, and `identityChanged`.
+
 ## See Also
 
 - <doc:HowToImplementService>

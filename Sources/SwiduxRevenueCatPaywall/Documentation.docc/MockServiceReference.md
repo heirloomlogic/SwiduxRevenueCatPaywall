@@ -11,7 +11,7 @@ The mock departs from the real `RevenueCatPaywallService` in two deliberate ways
 - A stream buffers every value its consumer has not read yet. The real stream keeps only the newest, so a slow consumer skips intermediate states; with the mock, a test that sends several snapshots before its consumer runs sees each one, in order.
 - A new stream always yields the current snapshot first. The real stream yields a first value only if RevenueCat has already delivered customer info in this process, and otherwise stays silent until the next change.
 
-This mock also differs from `MockPaywallService` in SwiduxPaywall: that mock's stream finishes after the initial yield, which is fine for static previews but cannot model purchase, refund, or family-share updates as a sequence.
+This mock also differs from `MockPaywallService` in SwiduxPaywall: that mock's stream finishes immediately without yielding any snapshots, which is fine for static previews driven by `customerInfo()` but cannot model purchase, refund, or family-share updates as a sequence.
 
 For vendor-free previews and development builds, Swidux's `SimulatedPaywallService` (in `SwiduxPaywall`) is often the better fit: it is driven from the dev paywall UI in `SwiduxDevPaywallUI`, can simulate latency, and needs no RevenueCat dependency. Prefer this mock in tests that need a synchronous `send(_:)`, arbitrary injected errors, `finish()`, or delivery of repeated identical snapshots (`SimulatedPaywallService` drops a change equal to the current state).
 

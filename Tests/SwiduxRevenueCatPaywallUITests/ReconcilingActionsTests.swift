@@ -148,4 +148,23 @@ struct ClosesAfterRestoreTests {
     func notPresentedIsQuiet() {
         #expect(!RevenueCatPaywallAndCustomerCenterModifier.closesAfterRestore(PaywallState(isPro: true)))
     }
+
+    @Test("An already-entitled user browsing for a permanent license is dismissed only if a new entitlement arrives")
+    func alreadyEntitledRestoreRequiresNewEntitlement() {
+        let initial = RevenueCatPaywallAndCustomerCenterModifier.EntitlementPair(
+            from: PaywallState(isPro: true, isPresented: true)
+        )
+        #expect(
+            !RevenueCatPaywallAndCustomerCenterModifier.closesAfterRestore(
+                PaywallState(isPro: true, isPresented: true),
+                presentedWith: initial
+            )
+        )
+        #expect(
+            RevenueCatPaywallAndCustomerCenterModifier.closesAfterRestore(
+                PaywallState(isPro: true, hasPermanentLicense: true, isPresented: true),
+                presentedWith: initial
+            )
+        )
+    }
 }

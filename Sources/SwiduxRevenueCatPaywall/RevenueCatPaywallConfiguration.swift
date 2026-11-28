@@ -19,8 +19,17 @@ public enum RevenueCatPaywall {
 
     /// Mirrors `RevenueCat.LogLevel` so callers can tune log verbosity without importing the
     /// RevenueCat module.
-    public enum LogLevel: Sendable {
-        case verbose, debug, info, warn, error
+    public enum LogLevel: Equatable, Hashable, CaseIterable, Sendable {
+        /// Emits all SDK diagnostics, including detailed request and cache activity.
+        case verbose
+        /// Emits debug diagnostics (the SDK default in Debug builds).
+        case debug
+        /// Emits informational events (the SDK default in Release builds).
+        case info
+        /// Emits warnings and errors only.
+        case warn
+        /// Emits errors only.
+        case error
 
         var rcValue: RevenueCat.LogLevel {
             switch self {
@@ -35,7 +44,7 @@ public enum RevenueCatPaywall {
 
     /// Mirrors `RevenueCat.Configuration.EntitlementVerificationMode` so callers can opt out of
     /// signed entitlement verification without importing the RevenueCat module.
-    public enum EntitlementVerification: Sendable {
+    public enum EntitlementVerification: Equatable, Hashable, CaseIterable, Sendable {
         /// No entitlement verification is performed; responses are trusted without a signature check.
         case disabled
         /// Entitlement responses are signature-verified (the SDK default). RevenueCat marks failed verification without failing parsing; ``RevenueCatPaywallService`` rejects the response by throwing on reads and restores or skipping a stream value.
@@ -51,7 +60,7 @@ public enum RevenueCatPaywall {
 
     /// Mirrors `RevenueCat.PurchasesAreCompletedBy` so callers can take over transaction
     /// finishing without importing the RevenueCat module.
-    public enum PurchasesCompletedBy: Sendable {
+    public enum PurchasesCompletedBy: Equatable, Hashable, CaseIterable, Sendable {
         /// RevenueCat finishes purchase transactions (the SDK default).
         case revenueCat
         /// Your app makes the purchases and finishes the transactions; RevenueCat observes.
@@ -71,7 +80,7 @@ public enum RevenueCatPaywall {
 
     /// Mirrors `RevenueCat.StoreKitVersion` so callers can pin a StoreKit version without
     /// importing the RevenueCat module.
-    public enum StoreKitVersion: Sendable {
+    public enum StoreKitVersion: Equatable, Hashable, CaseIterable, Sendable {
         /// Always use StoreKit 1.
         case storeKit1
         /// Always use StoreKit 2 (the SDK default).
@@ -90,14 +99,14 @@ public enum RevenueCatPaywall {
     /// Call once at app launch. Main-actor isolated so the `Purchases.isConfigured` check-then-act is atomic — the guard and `Purchases.configure` run without an interleaving suspension point. Call before using ``RevenueCatPaywallService`` to read or restore purchases. Repeat calls are ignored (with a logged warning), which is safe for SwiftUI `App` re-instantiation and previews.
     ///
     /// Surrounding whitespace is trimmed from `apiKey`. An empty key, or a secret (`sk_`) key that
-    /// must never ship in an app binary, trips an assertion in Debug builds and logs a fault in
-    /// Release.
+    /// must never ship in an app binary, trips an assertion in Debug builds, logs a fault in
+    /// Release, and leaves RevenueCat unconfigured so secret credentials are never transmitted.
     ///
     /// - Parameters:
     ///   - apiKey: RevenueCat public SDK key.
     ///   - appUserID: Optional stable identifier for the user. Pass `nil` to let RevenueCat
     ///     generate an anonymous ID. For users who sign in after launch, use
-    ///     ``logIn(appUserID:)``.
+    ///     ``RevenueCatPaywallService/logIn(appUserID:)``.
     ///   - userDefaults: Optional `UserDefaults` for RevenueCat to read and write its cache.
     ///     Pass an app-group `UserDefaults` to share entitlement state with widgets or
     ///     extensions.
@@ -134,10 +143,16 @@ public enum RevenueCatPaywall {
         }
 
         // A key pasted with a stray newline would otherwise fail every request's authentication.
-        let apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let problem = apiKeyProblem(apiKey) {
-            logger.fault("RevenueCatPaywall.configure(apiKey:): \(problem.message, privacy: .public)")
-            assertionFailure("RevenueCatPaywall.configure(apiKey:): \(problem.message)")
+        guard
+            let sanitizedKey = validatedAPIKey(
+                apiKey,
+                onProblem: { problem in
+                    logger.fault("RevenueCatPaywall.configure(apiKey:): \(problem.message, privacy: .public)")
+                    assertionFailure("RevenueCatPaywall.configure(apiKey:): \(problem.message)")
+                }
+            )
+        else {
+            return
         }
 
         // Set verbosity first so the SDK's own configuration diagnostics (key validation,
@@ -147,7 +162,7 @@ public enum RevenueCatPaywall {
         }
         Purchases.configure(
             with: makeConfiguration(
-                apiKey: apiKey,
+                apiKey: sanitizedKey,
                 appUserID: appUserID,
                 userDefaults: userDefaults,
                 entitlementVerification: entitlementVerification,
@@ -164,8 +179,9 @@ public enum RevenueCatPaywall {
         *, deprecated,
         message: "Use RevenueCatPaywallService.logIn(appUserID:) to receive typed results and errors."
     )
+    @MainActor
     public static func logIn(appUserID: String) async throws(RevenueCatPaywallIdentityError) {
-        guard Purchases.isConfigured else {
+        guard RevenueCatPaywallService.isConfigured else {
             throw RevenueCatPaywallIdentityError(
                 operation: .logIn,
                 reason: .notConfigured,
@@ -187,8 +203,9 @@ public enum RevenueCatPaywall {
         *, deprecated,
         message: "Use RevenueCatPaywallService.logOut() to receive typed results and errors."
     )
+    @MainActor
     public static func logOut() async throws(RevenueCatPaywallIdentityError) {
-        guard Purchases.isConfigured else {
+        guard RevenueCatPaywallService.isConfigured else {
             throw RevenueCatPaywallIdentityError(
                 operation: .logOut,
                 reason: .notConfigured,
@@ -210,13 +227,9 @@ public enum RevenueCatPaywall {
     /// The bundled UI modifiers call this automatically for purchases made through their `purchaseLogic`. Apps use this entry point for purchases made elsewhere, which keeps the RevenueCat SDK out of the app target.
     ///
     /// - Parameter purchaseResult: The result returned by StoreKit's `Product.purchase()`.
-    /// - Throws: Any error propagated from RevenueCat while recording the result.
-    /// - Precondition: ``configure(apiKey:appUserID:userDefaults:logLevel:entitlementVerification:purchasesAreCompletedBy:storeKitVersion:)`` has been called.
+    /// - Throws: ``RevenueCatPaywallError/notConfigured`` before configuration, or any error propagated from RevenueCat while recording the result.
     public static func recordPurchase(_ purchaseResult: Product.PurchaseResult) async throws {
-        precondition(
-            Purchases.isConfigured,
-            "Call RevenueCatPaywall.configure(apiKey:) before RevenueCatPaywall.recordPurchase(_:)."
-        )
+        try RevenueCatPaywallService.requireConfiguration()
         try await recordPurchase(purchaseResult) { result in
             _ = try await Purchases.shared.recordPurchase(result)
         }
@@ -231,10 +244,11 @@ public enum RevenueCatPaywall {
         operation: () async throws -> Void
     ) async throws(RevenueCatPaywallIdentityError) {
         let gate = RevenueCatIdentityOperationGate.shared
-        await gate.acquire()
+        await gate.acquire(advancingGeneration: false)
         defer { gate.release() }
         let identityBefore = currentIdentity()
         if operationKind == .logOut, identityBefore == .anonymous { return }
+        gate.advanceGeneration()
         do {
             try await operation()
         } catch {
@@ -272,10 +286,25 @@ public enum RevenueCatPaywall {
         }
     }
 
-    static func apiKeyProblem(_ apiKey: String) -> APIKeyProblem? {
+    static func validatedAPIKey(
+        _ apiKey: String,
+        onProblem: (APIKeyProblem) -> Void
+    ) -> String? {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let problem = apiKeyProblem(trimmed: trimmed) {
+            onProblem(problem)
+            return nil
+        }
+        return trimmed
+    }
+
+    static func apiKeyProblem(_ apiKey: String) -> APIKeyProblem? {
+        apiKeyProblem(trimmed: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func apiKeyProblem(trimmed: String) -> APIKeyProblem? {
         if trimmed.isEmpty { return .empty }
-        if trimmed.hasPrefix("sk_") { return .secret }
+        if trimmed.lowercased().hasPrefix("sk_") { return .secret }
         return nil
     }
 

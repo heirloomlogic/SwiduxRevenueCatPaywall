@@ -15,17 +15,24 @@ final class RevenueCatIdentityOperationGate: Sendable {
 
     private var isHeld = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
-    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    private var nextWaiterID: UInt64 = 0
+    private var idleWaiters: [(id: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
     private nonisolated let generation = Mutex<UInt64>(0)
 
     nonisolated init() {}
 
-    func acquire() async {
+    func acquire(advancingGeneration: Bool = true) async {
         if isHeld {
             await withCheckedContinuation { waiters.append($0) }
         } else {
             isHeld = true
         }
+        if advancingGeneration {
+            advanceGeneration()
+        }
+    }
+
+    func advanceGeneration() {
         generation.withLock { $0 &+= 1 }
     }
 
@@ -34,18 +41,44 @@ final class RevenueCatIdentityOperationGate: Sendable {
             isHeld = false
             let idle = idleWaiters
             idleWaiters.removeAll()
-            for waiter in idle { waiter.resume() }
+            for waiter in idle { waiter.continuation.resume(returning: true) }
         } else {
             waiters.removeFirst().resume()
         }
     }
 
-    /// Waits until no identity operation is running, then records the generation and app user ID a result must still match to be delivered.
-    func idleFence(appUserID: @escaping @Sendable () -> String) async -> Fence {
+    /// Waits until no identity operation is running, then records the generation and app user ID a
+    /// result must still match to be delivered. Returns `nil` if the waiting task is cancelled.
+    func idleFence(appUserID: @escaping @Sendable () -> String) async -> Fence? {
         while isHeld {
-            await withCheckedContinuation { idleWaiters.append($0) }
+            if Task.isCancelled { return nil }
+            let waiterID = nextWaiterID
+            nextWaiterID &+= 1
+            let resumed = await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    if Task.isCancelled {
+                        continuation.resume(returning: false)
+                    } else if !isHeld {
+                        continuation.resume(returning: true)
+                    } else {
+                        idleWaiters.append((id: waiterID, continuation: continuation))
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in
+                    self.cancelIdleWaiter(id: waiterID)
+                }
+            }
+            if !resumed || Task.isCancelled { return nil }
         }
+        guard !Task.isCancelled else { return nil }
         return Fence(gate: self, generation: generation.withLock { $0 }, appUserID: appUserID)
+    }
+
+    private func cancelIdleWaiter(id: UInt64) {
+        guard let index = idleWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = idleWaiters.remove(at: index)
+        waiter.continuation.resume(returning: false)
     }
 
     /// The identity a read, restore, or stream subscription started under.

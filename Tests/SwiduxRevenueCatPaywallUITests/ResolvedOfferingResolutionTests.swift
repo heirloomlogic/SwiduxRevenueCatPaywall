@@ -89,4 +89,61 @@ struct ResolvedOfferingResolutionTests {
             return
         }
     }
+
+    @Test("restoreReportedActiveEntitlement requires non-empty verified entitlements")
+    func restoreReportedActiveEntitlementChecksVerificationAndActive() {
+        let now = Date()
+        let empty = CustomerInfo(
+            entitlements: EntitlementInfos(entitlements: [:], verification: .verified),
+            requestDate: now,
+            firstSeen: now,
+            originalAppUserId: "user"
+        )
+        let active = CustomerInfo(
+            entitlements: EntitlementInfos(
+                entitlements: [
+                    "pro": EntitlementInfo(
+                        identifier: "pro",
+                        isActive: true,
+                        willRenew: true,
+                        periodType: .normal,
+                        store: .appStore,
+                        productIdentifier: "pro.monthly",
+                        isSandbox: true,
+                        ownershipType: .purchased,
+                        verification: .verified
+                    )
+                ],
+                verification: .verified
+            ),
+            requestDate: now,
+            firstSeen: now,
+            originalAppUserId: "user"
+        )
+        let forged = CustomerInfo(
+            entitlements: EntitlementInfos(
+                entitlements: [
+                    "pro": EntitlementInfo(
+                        identifier: "pro",
+                        isActive: true,
+                        willRenew: true,
+                        periodType: .normal,
+                        store: .appStore,
+                        productIdentifier: "pro.monthly",
+                        isSandbox: true,
+                        ownershipType: .purchased,
+                        verification: .failed
+                    )
+                ],
+                verification: .failed
+            ),
+            requestDate: now,
+            firstSeen: now,
+            originalAppUserId: "user"
+        )
+
+        #expect(!ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(empty))
+        #expect(ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(active))
+        #expect(!ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(forged))
+    }
 }

@@ -6,6 +6,7 @@
 import Foundation
 import RevenueCat
 import StoreKit
+import SwiduxRevenueCatPaywall
 import Testing
 
 @testable import SwiduxRevenueCatPaywallUI
@@ -41,46 +42,81 @@ struct ObserverModeHandlersTests {
         #expect(result.error is ObserverModePaywallError)
     }
 
-    @Test("A cancelled StoreKit purchase is reported before cancellation is returned")
-    func cancelledPurchaseIsReported() async {
-        let events = EventRecorder()
+    @Test("A cancelled StoreKit purchase returns cancellation without calling recordPurchase")
+    func cancelledPurchaseSkipsRecording() async {
         let result = await ObserverModePaywallAdapter.completePurchase(
             .userCancelled,
-            recordPurchase: { purchaseResult in
-                events.append(purchaseResult.isUserCancelled ? "record-cancelled" : "record-other")
-            }
+            recordPurchase: { _ in Issue.record("recordPurchase must not run for userCancelled") }
         )
-        events.append("return")
 
-        #expect(events.snapshot == ["record-cancelled", "return"])
         #expect(result.userCancelled)
         #expect(result.error == nil)
     }
 
-    @Test("A pending StoreKit purchase is reported and is not treated as cancellation")
-    func pendingPurchaseIsReported() async {
-        let events = EventRecorder()
+    @Test("A pending StoreKit purchase reports pending without calling recordPurchase")
+    func pendingPurchaseReportsPendingError() async {
         let result = await ObserverModePaywallAdapter.completePurchase(
             .pending,
-            recordPurchase: { purchaseResult in
-                events.append(purchaseResult.isPending ? "record-pending" : "record-other")
-            }
+            recordPurchase: { _ in Issue.record("recordPurchase must not run for pending") }
         )
 
-        #expect(events.snapshot == ["record-pending"])
         #expect(!result.userCancelled)
         #expect(result.error is ObserverModePaywallError)
     }
 
-    @Test("A reporting error is returned to RevenueCatUI")
-    func reportingErrorIsReturned() async {
-        let result = await ObserverModePaywallAdapter.completePurchase(
-            .pending,
-            recordPurchase: { _ in throw TestError.expected }
-        )
+    @Test("User-cancellation errors thrown by app purchase logic map to cancellation")
+    func thrownCancellationErrorsMapToCancelled() {
+        #expect(ObserverModePaywallAdapter.isUserCancellation(CancellationError()))
+        #expect(ObserverModePaywallAdapter.isUserCancellation(StoreKitError.userCancelled))
+        #expect(ObserverModePaywallAdapter.isUserCancellation(SKError(.paymentCancelled)))
+        #expect(!ObserverModePaywallAdapter.isUserCancellation(TestError.expected))
+    }
 
-        #expect(!result.userCancelled)
-        #expect(result.error is TestError)
+    @Test("Observer-mode restore rejects failed verification and checks active entitlements or subscriptions")
+    func restoreSucceededValidatesVerificationAndActiveAccess() throws {
+        let now = Date()
+        let verifiedPro = CustomerInfo(
+            entitlements: EntitlementInfos(
+                entitlements: [
+                    "pro": EntitlementInfo(
+                        identifier: "pro",
+                        isActive: true,
+                        willRenew: true,
+                        periodType: .normal,
+                        store: .appStore,
+                        productIdentifier: "pro.monthly",
+                        isSandbox: true,
+                        ownershipType: .purchased,
+                        verification: .verified
+                    )
+                ],
+                verification: .verified
+            ),
+            requestDate: now,
+            firstSeen: now,
+            originalAppUserId: "user-1"
+        )
+        #expect(try ObserverModePaywallAdapter.restoreSucceeded(from: verifiedPro))
+
+        let forged = CustomerInfo(
+            entitlements: EntitlementInfos(entitlements: [:], verification: .failed),
+            expirationDatesByProductId: ["pro.monthly": now.addingTimeInterval(3600)],
+            requestDate: now,
+            firstSeen: now,
+            originalAppUserId: "user-1"
+        )
+        #expect(throws: RevenueCatPaywallError.verificationFailed) {
+            try ObserverModePaywallAdapter.restoreSucceeded(from: forged)
+        }
+
+        let consumableOnly = CustomerInfo(
+            entitlements: EntitlementInfos(entitlements: [:], verification: .verified),
+            allPurchasedProductIds: ["tip.jar"],
+            requestDate: now,
+            firstSeen: now,
+            originalAppUserId: "user-1"
+        )
+        #expect(try !ObserverModePaywallAdapter.restoreSucceeded(from: consumableOnly))
     }
 
     @Test("Restore runs app logic before RevenueCat synchronization")
@@ -136,15 +172,5 @@ private final class EventRecorder: @unchecked Sendable {
 
     var snapshot: [String] {
         lock.withLock { events }
-    }
-}
-
-extension Product.PurchaseResult {
-    fileprivate var isPending: Bool {
-        if case .pending = self { true } else { false }
-    }
-
-    fileprivate var isUserCancelled: Bool {
-        if case .userCancelled = self { true } else { false }
     }
 }

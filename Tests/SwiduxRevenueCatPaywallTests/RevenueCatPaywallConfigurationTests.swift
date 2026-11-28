@@ -113,9 +113,38 @@ struct RevenueCatPaywallAPIKeyTests {
         #expect(RevenueCatPaywall.apiKeyProblem(key) == .empty)
     }
 
-    @Test("Secret keys are flagged, even with surrounding whitespace", arguments: ["sk_AbC123", " sk_AbC123\n"])
+    @Test(
+        "Secret keys are flagged, even with surrounding whitespace or uppercase",
+        arguments: ["sk_AbC123", " sk_AbC123\n", "SK_AbC123"])
     func secretKeysFlagged(key: String) {
         #expect(RevenueCatPaywall.apiKeyProblem(key) == .secret)
+    }
+
+    @Test("validatedAPIKey rejects empty and secret keys and trims valid keys")
+    func validatedAPIKeyRejectsInvalidAndTrimsValid() {
+        var reported: [RevenueCatPaywall.APIKeyProblem] = []
+        #expect(RevenueCatPaywall.validatedAPIKey("   ", onProblem: { reported.append($0) }) == nil)
+        #expect(RevenueCatPaywall.validatedAPIKey("sk_secret", onProblem: { reported.append($0) }) == nil)
+        #expect(RevenueCatPaywall.validatedAPIKey(" appl_valid\n", onProblem: { reported.append($0) }) == "appl_valid")
+        #expect(reported == [.empty, .secret])
+    }
+
+    @Test("entitlementIDProblem flags empty or whitespace-only identifiers")
+    func entitlementIDValidation() {
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(entitlementID: "pro", permanentLicenseEntitlementID: nil)
+                == nil)
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(
+                entitlementID: "pro", permanentLicenseEntitlementID: "lifetime") == nil)
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(entitlementID: "", permanentLicenseEntitlementID: nil) != nil)
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(entitlementID: "   ", permanentLicenseEntitlementID: nil)
+                != nil)
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(entitlementID: "pro", permanentLicenseEntitlementID: " ")
+                != nil)
     }
 }
 
@@ -144,6 +173,9 @@ struct RevenueCatPaywallConfigureTests {
         }
         await #expect(throws: RevenueCatPaywallError.notConfigured) {
             try await service.restorePurchases()
+        }
+        await #expect(throws: RevenueCatPaywallError.notConfigured) {
+            try await RevenueCatPaywall.recordPurchase(.pending)
         }
         var earlyIterator = service.customerInfoStream().makeAsyncIterator()
         #expect(await earlyIterator.next() == nil)
@@ -478,9 +510,45 @@ struct RevenueCatPaywallIdentityTests {
         #expect(reason(.invalidAppUserIdError) == .invalidAppUserID)
         #expect(reason(.networkError) == .networkUnavailable)
         #expect(reason(.offlineConnectionError) == .networkUnavailable)
+        #expect(reason(.apiEndpointBlockedError) == .networkUnavailable)
         #expect(reason(.signatureVerificationFailed) == .verificationFailed)
         #expect(reason(.configurationError) == .configuration)
+        #expect(reason(.invalidCredentialsError) == .configuration)
+        #expect(reason(.unsupportedError) == .configuration)
+        #expect(reason(.featureNotAvailableInCustomEntitlementsComputationMode) == .configuration)
         #expect(reason(.unknownError) == .providerFailure)
+        #expect(
+            RevenueCatPaywallService.identityFailureReason(from: RevenueCatPaywallError.verificationFailed)
+                == .verificationFailed
+        )
+        #expect(
+            RevenueCatPaywallService.identityFailureReason(
+                from: NSError(domain: "OtherDomain", code: 1)
+            ) == .providerFailure
+        )
+    }
+
+    @Test("Package error types provide localized descriptions and public initializers")
+    func packageErrorsProvideDescriptionsAndPublicInits() {
+        for error in RevenueCatPaywallError.allCases {
+            #expect(error.errorDescription?.isEmpty == false)
+        }
+        for reason in RevenueCatPaywallIdentityError.Reason.allCases {
+            let error = RevenueCatPaywallIdentityError(
+                operation: .logIn,
+                reason: reason,
+                identityBefore: nil,
+                identityAfter: nil
+            )
+            #expect(error.errorDescription?.isEmpty == false)
+            #expect(!error.identityChanged)
+        }
+        let result = RevenueCatPaywallIdentityResult(
+            identity: .appUserID("user-1"),
+            snapshot: EntitlementSnapshot(isPro: true),
+            identityChanged: true
+        )
+        #expect(result.identity == .appUserID("user-1"))
     }
 }
 

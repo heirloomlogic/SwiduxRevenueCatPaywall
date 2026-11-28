@@ -25,11 +25,17 @@ cat > "$fixture/Package.swift" <<'SWIFT'
 import Foundation
 import PackageDescription
 
+// .package(url: "https://example.com/commented-out", from: "0.0.1")
 var package = Package(
     name: "Fixture",
     dependencies: [
         .package(url: "https://example.com/dependency", from: "1.2.3"),
-        .package(name: "NamedDependency", url: "https://example.com/named-dependency", from: "4.5.6"),
+        .package(
+            name: "NamedDependency",
+            url: "https://example.com/named-dependency",
+            // trailing comma and inline comment
+            from: "4.5.6",
+        ),
     ],
     targets: [
         .target(name: "Fixture", dependencies: [.product(name: "Dependency", package: "dependency")]),
@@ -59,13 +65,16 @@ printf '%s\n' "$*" >> "$FLOOR_TEST_OBSERVATION_DIR/invocations"
 
 case "$*" in
     "package resolve")
-        grep -Fq '.package(url: "https://example.com/dependency", exact: "1.2.3")' Package.swift
-        grep -Fq '.package(name: "NamedDependency", url: "https://example.com/named-dependency", exact: "4.5.6")' Package.swift
-        grep -Fq '.package(url: "https://example.com/dev-tool", exact: "7.8.9")' Package.swift
-        grep -Fq '.package(name: "NamedDevTool", url: "https://example.com/named-dev-tool", exact: "10.11.12")' Package.swift
-        if grep -Fq 'from:' Package.swift; then
-            printf 'a floor requirement was not replaced\n' >&2
-            exit 1
+        if [[ "${FLOOR_TEST_SKIP_FIXTURE_CHECKS:-0}" != "1" ]]; then
+            grep -Fq '.package(url: "https://example.com/dependency", exact: "1.2.3")' Package.swift
+            grep -Fq 'exact: "4.5.6",' Package.swift
+            grep -Fq '.package(url: "https://example.com/dev-tool", exact: "7.8.9")' Package.swift
+            grep -Fq '.package(name: "NamedDevTool", url: "https://example.com/named-dev-tool", exact: "10.11.12")' Package.swift
+            grep -Fq '// .package(url: "https://example.com/commented-out", from: "0.0.1")' Package.swift
+            if grep -Ev '^[[:space:]]*//' Package.swift | grep -Fq 'from:'; then
+                printf 'a floor requirement was not replaced\n' >&2
+                exit 1
+            fi
         fi
         if [[ -e Package.resolved ]]; then
             printf 'the tracked lockfile was present before fresh resolution\n' >&2
@@ -78,9 +87,9 @@ case "$*" in
         cp Package.swift "$FLOOR_TEST_OBSERVATION_DIR/resolved-Package.swift"
         printf 'fresh lockfile\n' > Package.resolved
         ;;
-    "build --build-tests")
+    "test")
         grep -Fq 'fresh lockfile' Package.resolved
-        touch "$FLOOR_TEST_OBSERVATION_DIR/built"
+        touch "$FLOOR_TEST_OBSERVATION_DIR/tested"
         ;;
     *)
         printf 'unexpected swift invocation: %s\n' "$*" >&2
@@ -93,15 +102,35 @@ chmod +x "$test_root/bin/swift"
 manifest_before="$(shasum -a 256 "$fixture/Package.swift")"
 lock_before="$(shasum -a 256 "$fixture/Package.resolved")"
 
-FLOOR_TEST_OBSERVATION_DIR="$test_root/observations" PATH="$test_root/bin:$PATH" TMPDIR="$test_root/tmp" "$floor_script" "$fixture"
+FLOOR_TEST_OBSERVATION_DIR="$test_root/observations" PATH="$test_root/bin:$PATH" TMPDIR="$test_root/tmp" "$floor_script" "$fixture" > "$test_root/floor-output"
 
-[[ -f "$test_root/observations/built" ]] || fail "the temporary package was not built with tests"
-[[ "$(cat "$test_root/observations/invocations")" == $'package resolve\nbuild --build-tests' ]] || fail "resolve and build did not run in order"
+[[ -f "$test_root/observations/tested" ]] || fail "the temporary package was not tested"
+[[ "$(cat "$test_root/observations/invocations")" == $'package resolve\ntest' ]] || fail "resolve and test did not run in order"
+grep -Fq '  https://example.com/dependency @ 1.2.3' "$test_root/floor-output" || fail "single-line floor was omitted from summary"
+grep -Fq '  https://example.com/named-dependency @ 4.5.6' "$test_root/floor-output" || fail "multiline trailing-comma floor was omitted from summary"
+if grep -Fq 'commented-out' "$test_root/floor-output"; then
+    fail "a commented-out package requirement appeared in summary"
+fi
 [[ "$(shasum -a 256 "$fixture/Package.swift")" == "$manifest_before" ]] || fail "the source manifest changed"
 [[ "$(shasum -a 256 "$fixture/Package.resolved")" == "$lock_before" ]] || fail "the source lockfile changed"
 if find "$test_root/tmp" -mindepth 1 -print -quit | grep -q .; then
     fail "the temporary package copy was not removed"
 fi
+
+# Verify the real repository manifest converts and summarizes cleanly under a stubbed swift.
+: > "$test_root/observations/invocations"
+rm -f "$test_root/observations/tested"
+FLOOR_TEST_SKIP_FIXTURE_CHECKS=1 FLOOR_TEST_OBSERVATION_DIR="$test_root/observations" PATH="$test_root/bin:$PATH" TMPDIR="$test_root/tmp" "$floor_script" "$repository_root" > "$test_root/repo-floor-output"
+[[ -f "$test_root/observations/tested" ]] || fail "the real repository manifest was not tested"
+grep -Fq 'https://github.com/HeirloomLogic/Swidux @' "$test_root/repo-floor-output" || fail "Swidux floor missing from real manifest summary"
+grep -Fq 'https://github.com/RevenueCat/purchases-ios-spm @' "$test_root/repo-floor-output" || fail "RevenueCat floor missing from real manifest summary"
+
+# Nonexistent path exits cleanly with 64.
+set +e
+"$floor_script" "$test_root/does-not-exist" > "$test_root/missing-dir-output" 2>&1
+missing_status=$?
+set -e
+[[ "$missing_status" -eq 64 ]] || fail "expected exit 64 for missing directory, got $missing_status"
 
 exact_fixture="$test_root/exact-fixture"
 mkdir -p "$exact_fixture"
@@ -116,5 +145,8 @@ if FLOOR_TEST_OBSERVATION_DIR="$test_root/observations" PATH="$test_root/bin:$PA
     fail "a manifest without from requirements was accepted"
 fi
 grep -Fq 'no from: dependency requirements found' "$test_root/no-floor-output" || fail "the missing-floor error was unclear"
+if find "$test_root/tmp" -mindepth 1 -print -quit | grep -q .; then
+    fail "the temporary package copy was not removed after failure"
+fi
 
 printf 'Dependency floor script tests passed.\n'

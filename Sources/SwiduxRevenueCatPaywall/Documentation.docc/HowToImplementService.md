@@ -141,24 +141,26 @@ if case .success(.verified(let transaction)) = result {
 }
 ```
 
-The package exposes only StoreKit types. Apps do not import RevenueCat. The bundled paywall performs this reporting and finishing sequence when you pass `RevenueCatPaywallPurchaseLogic`; see <doc:HowToPresentTheUI>.
+The package exposes only StoreKit types here, so app targets do not need to import RevenueCat. (In `SwiduxRevenueCatPaywallUI`, passing custom `fonts:` to the paywall modifiers requires `import RevenueCatUI`.) The bundled paywall performs this reporting and finishing sequence when you pass `RevenueCatPaywallPurchaseLogic`; see <doc:HowToPresentTheUI>.
 
 ## Step 3: Construct the service
 
 Create the service with the entitlement identifier you set up in the RevenueCat dashboard:
 
 ```swift
+import Swidux
 import SwiduxPaywall
 import SwiduxRevenueCatPaywall
 
+let cacheStore = KeychainKeyValueStore(service: "com.example.myapp")
 let revenueCatService = RevenueCatPaywallService(entitlementID: "pro")
 let service = ResilientPaywallService(
     base: revenueCatService,
-    store: KeychainKeyValueStore(service: "com.example.myapp")
+    store: cacheStore
 )
 ```
 
-Back this cache with the Keychain as shown; a `UserDefaults` plist is user-editable and can be restored from a doctored backup. The cache is not tied to an account, so remove it when the purchase account changes (see <doc:HowToImplementService#Account-changes>).
+Back this cache with the Keychain as shown; a `UserDefaults` plist is user-editable and can be restored from a doctored backup. On sandboxed macOS builds, ensure a valid Keychain signing/entitlement configuration is present so Keychain writes persist (`errSecMissingEntitlement` otherwise causes silent write failures). The cache is not tied to an account, so remove it when the purchase account changes (see <doc:HowToImplementService#Account-changes>).
 
 `ResilientPaywallService` (from SwiduxPaywall) persists the last entitlement snapshot a successful read delivered, so a slow or failing network at cold launch never gates a paying user as free — the last-known-good state holds until live data arrives, and a genuine lapse is honoured on the next successful read. The bare `RevenueCatPaywallService` works too, but for production the resilient wrapper is the right default.
 
@@ -166,7 +168,7 @@ If your app sells a separate lifetime SKU alongside a subscription, see <doc:How
 
 ## Step 4: Register the paywall plugin
 
-Pass the service to `PaywallPlugin` when wiring the store:
+Pass the service to `PaywallPlugin` when wiring the store, keeping references to `revenueCatService` and `cacheStore` if your app switches purchase accounts:
 
 ```swift
 // AppStore.swift
@@ -175,7 +177,12 @@ import SwiduxPaywall
 import SwiduxRevenueCatPaywall
 
 extension Store where State == AppState, Action == AppAction {
-    static func configured() -> AppStore {
+    static func configured(
+        paywallService: any PaywallService = ResilientPaywallService(
+            base: RevenueCatPaywallService(entitlementID: "pro"),
+            store: KeychainKeyValueStore(service: "com.example.myapp")
+        )
+    ) -> AppStore {
         let plugins = PluginHost<AppState, AppAction>()
 
         plugins.register(
@@ -183,10 +190,7 @@ extension Store where State == AppState, Action == AppAction {
                 state: \.paywall,
                 action: AppAction.paywall,
                 extractAction: { if case .paywall(let a) = $0 { return a }; return nil },
-                service: ResilientPaywallService(
-                    base: RevenueCatPaywallService(entitlementID: "pro"),
-                    store: KeychainKeyValueStore(service: "com.example.myapp")
-                )
+                service: paywallService
             )
         )
 

@@ -190,6 +190,24 @@ struct EntitlementVerificationTests {
         await #expect(throws: RevenueCatPaywallError.verificationFailed) { try await resilient.customerInfo() }
     }
 
+    @Test("A forged permanent-license entitlement fails the read even when pro and response are verified")
+    func forgedPermanentLicenseEntitlementFailsRead() {
+        #expect(throws: RevenueCatPaywallError.verificationFailed) {
+            try RevenueCatPaywallService.makeSnapshot(
+                from: makeCustomerInfo(
+                    entitlements: [
+                        "pro": makeEntitlement(id: "pro", isActive: true, verification: .verified),
+                        "lifetime": makeEntitlement(id: "lifetime", isActive: true, verification: .failed),
+                    ],
+                    verification: .verified
+                ),
+                entitlementID: "pro",
+                permanentLicenseEntitlementID: "lifetime",
+                nonLiveSource: .cache
+            )
+        }
+    }
+
     @Test("A forged read falls back to a cached pro entitlement and leaves the cache untouched")
     func forgedReadFallsBackToCache() async throws {
         let store = InMemoryKeyValueStore()
@@ -275,6 +293,45 @@ struct ResponseFreshnessTests {
 
         #expect(snapshot.isPro)
         #expect(snapshot.source == nonLiveSource)
+    }
+
+    @Test("Live paths stay .live even when device clock is skewed past the freshness window")
+    func livePathIgnoresClockSkew() throws {
+        let snapshot = try makeSnapshot(requestedAgo: 3600, nonLiveSource: .live)
+
+        #expect(snapshot.isPro)
+        #expect(snapshot.source == .live)
+    }
+
+    @Test("Post-replay stream updates remain .live even under device clock skew")
+    func postReplayStreamUpdateStaysLiveUnderClockSkew() async {
+        let (upstream, continuation) = AsyncStream<CustomerInfo>.makeStream()
+        var iterator = RevenueCatPaywallService.mapStream(
+            upstream,
+            entitlementID: "pro",
+            permanentLicenseEntitlementID: nil
+        ).makeAsyncIterator()
+
+        continuation.yield(
+            makeCustomerInfo(
+                entitlements: [:],
+                requestDate: Date().addingTimeInterval(-3600)
+            )
+        )
+        let replay = await iterator.next()
+        #expect(replay?.source == .cacheSeed)
+
+        continuation.yield(
+            makeCustomerInfo(
+                entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)],
+                requestDate: Date().addingTimeInterval(-3600)
+            )
+        )
+        let liveUpdate = await iterator.next()
+        #expect(liveUpdate?.isPro == true)
+        #expect(liveUpdate?.source == .live)
+
+        continuation.finish()
     }
 
     @Test("A cached stream replay does not renew ResilientPaywallService's cache")
@@ -454,6 +511,7 @@ struct MapStreamTests {
         await gate.release()
         // Completes only once the mapping task has returned.
         for await _ in mappingEnded {}
+        #expect(counter.opened == 0, "A cancelled stream must never open an upstream subscription.")
         #expect(counter.opened == counter.ended, "Every subscription the task opened must end.")
     }
 

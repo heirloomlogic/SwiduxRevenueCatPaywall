@@ -214,4 +214,15 @@ struct MockRevenueCatPaywallServiceTests {
         #expect(snapshot.isPro)
         #expect(snapshot.hasPermanentLicense)
     }
+
+    @Test("Deallocating the mock finishes open streams")
+    func deinitFinishesOpenStreams() async {
+        var mock: MockRevenueCatPaywallService? = MockRevenueCatPaywallService(isPro: true)
+        var iterator = mock?.customerInfoStream().makeAsyncIterator()
+        #expect(await iterator?.next()?.isPro == true)
+
+        mock = nil
+
+        #expect(await iterator?.next() == nil)
+    }
 }

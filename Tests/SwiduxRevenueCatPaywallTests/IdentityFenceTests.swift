@@ -118,6 +118,86 @@ struct IdentityFenceTests {
         await #expect(throws: RevenueCatPaywallError.identityChanged) { try await read.value }
     }
 
+    @Test("A read error that arrives after an identity change throws identityChanged instead of leaking A's error")
+    func delayedReadErrorThrowsIdentityChanged() async {
+        struct StaleAccountError: Error {}
+        let user = AppUserID("A")
+        let service = self.service
+        let (fetchStarted, started) = AsyncStream<Void>.makeStream()
+        let (releaseFetch, release) = AsyncStream<Void>.makeStream()
+        let read = Task {
+            try await service.fencedSnapshot(
+                appUserID: { user.current },
+                fetch: {
+                    started.yield(())
+                    for await _ in releaseFetch { break }
+                    throw StaleAccountError()
+                }
+            )
+        }
+        for await _ in fetchStarted { break }
+
+        await Transition.logInToB.perform(service: service, user: user)
+        release.yield(())
+
+        await #expect(throws: RevenueCatPaywallError.identityChanged) { try await read.value }
+    }
+
+    @Test("Cancelling a read waiting on the identity gate unblocks immediately without fetching")
+    func cancellingWaitingReadDoesNotFetch() async {
+        await gate.acquire()
+        let fetched = Mutex(false)
+        let service = self.service
+        let read = Task {
+            try await service.fencedSnapshot(
+                appUserID: { "A" },
+                fetch: {
+                    fetched.withLock { $0 = true }
+                    return proInfo()
+                }
+            )
+        }
+        await Task.yield()
+        read.cancel()
+
+        await #expect(throws: CancellationError.self) { try await read.value }
+        #expect(!fetched.withLock { $0 })
+        gate.release()
+    }
+
+    @Test("An already-anonymous no-op logout does not invalidate an active fence")
+    func anonymousNoOpLogoutPreservesActiveFence() async throws {
+        let user = AppUserID(anonymousID)
+        let service = self.service
+        let (fetchStarted, started) = AsyncStream<Void>.makeStream()
+        let (releaseFetch, release) = AsyncStream<Void>.makeStream()
+        let read = Task {
+            try await service.fencedSnapshot(
+                appUserID: { user.current },
+                fetch: {
+                    started.yield(())
+                    for await _ in releaseFetch { break }
+                    return proInfo(for: anonymousID)
+                }
+            )
+        }
+        for await _ in fetchStarted { break }
+
+        let logoutResult = try await service.logOut(
+            currentIdentity: { .anonymous },
+            cachedCustomerInfo: { nil },
+            operation: {
+                Issue.record("Already-anonymous logout must not run SDK operation")
+                return freeInfo()
+            }
+        )
+        #expect(!logoutResult.identityChanged)
+        release.yield(())
+
+        let snapshot = try await read.value
+        #expect(snapshot.isPro)
+    }
+
     @Test("A read that starts during a login waits and reads the new identity")
     func readDuringLoginWaits() async throws {
         let user = AppUserID("A")
@@ -293,6 +373,25 @@ struct IdentityFenceTests {
                 return freeInfo()
             }
         )
+
+        let second = try #require(await subscriptions.next())
+        upstreams.send(freeInfo(for: "B"), for: "B", through: second)
+        #expect(await snapshots.next()?.isPro == false)
+    }
+
+    @Test("An upstream finishing after an identity change triggers resubscription instead of ending the stream")
+    func upstreamFinishAfterIdentityChangeResubscribes() async throws {
+        let user = AppUserID("A")
+        let upstreams = Upstreams()
+        var subscriptions = upstreams.subscriptions.makeAsyncIterator()
+        var snapshots = mapStream(upstreams: upstreams, user: user).makeAsyncIterator()
+
+        let first = try #require(await subscriptions.next())
+        upstreams.send(proInfo(), for: "A", through: first)
+        #expect(await snapshots.next()?.isPro == true)
+
+        await Transition.logInToB.perform(service: service, user: user)
+        first.continuation.finish()
 
         let second = try #require(await subscriptions.next())
         upstreams.send(freeInfo(for: "B"), for: "B", through: second)

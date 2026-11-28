@@ -7,7 +7,7 @@ import Foundation
 import SwiduxPaywall
 
 /// Errors ``RevenueCatPaywallService`` raises itself, as opposed to errors it propagates from the RevenueCat SDK.
-public enum RevenueCatPaywallError: Error, Equatable, Sendable {
+public enum RevenueCatPaywallError: Error, Equatable, Hashable, CaseIterable, Sendable {
     /// RevenueCat has not been configured, so the requested operation cannot start.
     case notConfigured
     /// The response or a configured entitlement failed signature verification, so no snapshot was produced.
@@ -17,7 +17,7 @@ public enum RevenueCatPaywallError: Error, Equatable, Sendable {
 }
 
 /// A provider-independent description of the active purchase identity.
-public enum RevenueCatPaywallIdentity: Equatable, Sendable {
+public enum RevenueCatPaywallIdentity: Equatable, Hashable, Sendable {
     /// RevenueCat is using a generated anonymous identity.
     case anonymous
     /// RevenueCat is using the application's stable user identifier.
@@ -32,23 +32,48 @@ public struct RevenueCatPaywallIdentityResult: Equatable, Sendable {
     public let snapshot: EntitlementSnapshot?
     /// Whether the active identity differs from the identity observed before the operation.
     public let identityChanged: Bool
+
+    /// Creates a completed identity operation result.
+    ///
+    /// - Parameters:
+    ///   - identity: The identity active after the operation.
+    ///   - snapshot: The mapped entitlement state returned by the provider, or `nil` for an
+    ///     already-anonymous logout with no accepted cached customer info.
+    ///   - identityChanged: Whether the active identity differs from the identity before the operation.
+    public init(
+        identity: RevenueCatPaywallIdentity,
+        snapshot: EntitlementSnapshot?,
+        identityChanged: Bool
+    ) {
+        self.identity = identity
+        self.snapshot = snapshot
+        self.identityChanged = identityChanged
+    }
 }
 
 /// A package-owned failure from a login or logout operation.
-public struct RevenueCatPaywallIdentityError: Error, Equatable, Sendable {
+public struct RevenueCatPaywallIdentityError: Error, Equatable, Hashable, Sendable {
     /// The identity operation that failed.
-    public enum Operation: Equatable, Sendable {
+    public enum Operation: Equatable, Hashable, CaseIterable, Sendable {
+        /// A sign-in operation targeting an application user identifier.
         case logIn
+        /// A sign-out operation returning to an anonymous identity.
         case logOut
     }
 
     /// A provider-independent reason callers can handle without importing RevenueCat.
-    public enum Reason: Equatable, Sendable {
+    public enum Reason: Equatable, Hashable, CaseIterable, Sendable {
+        /// RevenueCat has not been configured yet.
         case notConfigured
+        /// The supplied application user identifier was rejected as invalid.
         case invalidAppUserID
+        /// A network or connectivity error prevented completing the request.
         case networkUnavailable
+        /// The returned customer information failed entitlement signature verification.
         case verificationFailed
+        /// The provider rejected the operation due to SDK or credentials misconfiguration.
         case configuration
+        /// Any other error reported by the purchase provider.
         case providerFailure
     }
 
@@ -66,7 +91,14 @@ public struct RevenueCatPaywallIdentityError: Error, Equatable, Sendable {
         return identityBefore != identityAfter
     }
 
-    init(
+    /// Creates an identity operation error.
+    ///
+    /// - Parameters:
+    ///   - operation: The identity operation that failed.
+    ///   - reason: The provider-independent failure reason.
+    ///   - identityBefore: The identity active before the operation, or `nil` when unconfigured.
+    ///   - identityAfter: The identity observed after the failure, or `nil` when unconfigured.
+    public init(
         operation: Operation,
         reason: Reason,
         identityBefore: RevenueCatPaywallIdentity?,

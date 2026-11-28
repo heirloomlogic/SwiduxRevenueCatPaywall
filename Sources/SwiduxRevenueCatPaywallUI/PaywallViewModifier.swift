@@ -556,16 +556,12 @@ struct RevenueCatPaywallAndCustomerCenterModifier: ViewModifier {
                     customerCenterSheetMounted = true
                 }
                 #endif
-                let actions = Self.reconcilingActions(
+                for action in Self.reconcilingActions(
                     from: PaywallState(),
                     to: state,
                     restoreCompleted: completedRestores > 0
-                )
-                guard !actions.isEmpty else { return }
-                Task { @MainActor in
-                    for action in actions {
-                        onAction(action)
-                    }
+                ) {
+                    onAction(action)
                 }
             }
             .modifier(

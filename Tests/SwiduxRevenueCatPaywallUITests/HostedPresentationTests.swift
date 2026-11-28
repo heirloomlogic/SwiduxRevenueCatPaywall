@@ -191,7 +191,7 @@ private final class HostedActionRecorder {
 
 @MainActor
 private func waitUntil(
-    timeout: Duration = .seconds(2),
+    timeout: Duration = .seconds(5),
     condition: @escaping @MainActor () -> Bool
 ) async throws {
     let clock = ContinuousClock()

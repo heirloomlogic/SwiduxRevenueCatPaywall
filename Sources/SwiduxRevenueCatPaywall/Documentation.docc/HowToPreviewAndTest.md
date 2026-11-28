@@ -10,7 +10,7 @@ For the API reference, see <doc:MockServiceReference>.
 
 ## Why a different mock from SwiduxPaywall's
 
-`SwiduxPaywall` ships its own `MockPaywallService` whose stream finishes after the initial yield. That works for static "Pro" and "Free" previews but cannot model purchase, refund, or family-share transitions as a sequence. `MockRevenueCatPaywallService` keeps the stream open until you call `finish()`, which lets a single test verify the store reacts correctly to an *order* of snapshots.
+`SwiduxPaywall` ships its own `MockPaywallService` whose stream finishes immediately without yielding any snapshots. That works for static "Pro" and "Free" previews but cannot model purchase, refund, or family-share transitions as a sequence. `MockRevenueCatPaywallService` keeps the stream open until you call `finish()`, which lets a single test verify the store reacts correctly to an *order* of snapshots.
 
 When you only need a static state (one snapshot, one render pass), either mock works. When you need a sequence, use this one.
 

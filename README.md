@@ -57,13 +57,17 @@ plugins.register(
 
 // 3. UI
 ContentView()
+    .task {
+        store.send(.paywall(.observeCustomerInfo))
+        store.send(.paywall(.refreshCustomerInfo))
+    }
     .revenueCatPaywallAndCustomerCenter(
         state: store.paywall,
         onAction: { store.send(.paywall($0)) }
     )
 ```
 
-Back the persisted entitlement cache with `KeychainKeyValueStore`; a user-editable `UserDefaults` cache can grant access offline. Attach the modifier once, to one app-wide presentation host. In a multi-window app, choose one scene to own it instead of placing it in content instantiated for every `WindowGroup` window. Gate features by reading `store.paywall.isGateSatisfied`. Trigger the paywall with `store.send(.paywall(.request(reason: "...")))`. See the [Getting Started](https://heirloomlogic.github.io/SwiduxRevenueCatPaywall/documentation/swiduxrevenuecatpaywall/gettingstarted) guide for the full walk-through.
+Back the persisted entitlement cache with `KeychainKeyValueStore`; a user-editable `UserDefaults` cache can grant access offline. Note that `ResilientPaywallService`'s cache is not account-scoped — if your app switches purchase accounts with `logIn`/`logOut`, clear the cache before and after switching (see [Account changes](https://heirloomlogic.github.io/SwiduxRevenueCatPaywall/documentation/swiduxrevenuecatpaywall/howtoimplementservice#Account-changes)). On sandboxed macOS builds, ensure a valid Keychain entitlement / signing configuration is present so Keychain writes succeed. Attach the modifier once, to one app-wide presentation host. In a multi-window app, choose one scene to own it instead of placing it in content instantiated for every `WindowGroup` window. Gate features by reading `store.paywall.isGateSatisfied`. Trigger the paywall with `store.send(.paywall(.request(reason: "...")))`. Passing custom `fonts:` to the paywall modifiers requires `import RevenueCatUI`; otherwise app targets do not need to import RevenueCat or RevenueCatUI. See the [Getting Started](https://heirloomlogic.github.io/SwiduxRevenueCatPaywall/documentation/swiduxrevenuecatpaywall/gettingstarted) guide for the full walk-through.
 
 ## Documentation
 

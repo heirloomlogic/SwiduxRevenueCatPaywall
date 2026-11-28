@@ -6,7 +6,7 @@ API reference for the paywall, customer-center, and composed view modifiers in `
 
 The UI product layers three view modifiers on top of `RevenueCatUI`. Two primitives present the paywall and customer center directly from a `Binding<Bool>`; one convenience modifier composes both, driven by `PaywallState`. Each presentation modifier attaches to the modified content view directly — there are no `View` wrappers and no `.background { … }` indirection. This shape is what makes the macOS sheet machinery present reliably.
 
-For step-by-step wiring, see *How to Present the UI* in the `SwiduxRevenueCatPaywall` documentation. For the rationale behind platform-specific behavior, see *Platform Behavior* in the same catalog.
+For step-by-step wiring, see <doc:HowToPresentTheUI>. For the rationale behind platform-specific behavior, see <doc:PlatformBehavior>.
 
 ## Library target
 
@@ -71,7 +71,7 @@ extension View {
 }
 ```
 
-Attaches the customer center as a platform-appropriate sheet.
+Attaches the customer center using a platform-appropriate presentation.
 
 - **iOS** — Presents `RevenueCatUI.CustomerCenterView` in a `sheet`.
 - **macOS** — Opens `itms-apps://apps.apple.com/account/subscriptions` through SwiftUI's `openURL` environment action (falling back to the `https://apps.apple.com/account/subscriptions` web URL if nothing handles the `itms-apps` scheme), immediately clears the binding, and fires `onDismiss`. RevenueCatUI does not ship a customer center on macOS.
@@ -132,6 +132,18 @@ ContentView()
 ```
 
 This attaches the same presentation surfaces but leaves the iOS exclusivity and close-after-restore rules to the app. Use the convenience modifier when both surfaces are needed; use the primitives when only one is needed or when you want to interleave other modifiers between them.
+
+## Supporting Types
+
+- `RevenueCatPaywallPresentationStyle` — Controls iOS modal presentation (`.automatic`, `.sheet`, `.fullScreen` on iOS; always `.sheet` on macOS).
+- `RevenueCatPaywallPurchaseLogic` — App-owned StoreKit 2 purchase and restore closures for `purchasesAreCompletedBy: .myApp`.
+- `RevenueCatPaywallEvent` — Outcome events emitted via `onEvent`: `.purchaseCompleted`, `.purchaseCancelled`, `.purchaseFailed`, `.restoreCompleted`, and `.restoreFailed`.
+- `RevenueCatPaywallPurchaseResult` — Foundation product, transaction, and active/purchased identifier fields for a completed purchase.
+- `RevenueCatPaywallRestoreResult` — Foundation active and purchased product identifier fields for a completed restore.
+- `RevenueCatPaywallFailure` — Package-owned `Error` & `LocalizedError` carrying `domain`, `code`, and `message` for failed purchases and restores.
+- `RevenueCatPaywallEventHandler` — `@MainActor @Sendable (RevenueCatPaywallEvent) -> Void` callback typealias.
+
+> Note: Passing custom `fonts:` to either paywall-presenting modifier requires `import RevenueCatUI` for `PaywallFontProvider`. All other parameters use only Foundation, StoreKit, SwiftUI, and package-owned types.
 
 ## See Also
 

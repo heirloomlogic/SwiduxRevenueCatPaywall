@@ -10,12 +10,37 @@ Without the sentinel, `swift build` resolves a clean, consumer-mode manifest: no
 touch .dev-tooling
 ```
 
-That enables Persnoop lint-on-build in Xcode and the command line, and lets `swift package generate-documentation` resolve the DocC plugin. CI also runs strict `swift-format` lint over every file in `Sources` and `Tests`. Run the same whole-tree check before pushing:
+That enables Persnoop lint-on-build in Xcode and the command line, and lets `swift package generate-documentation` resolve the DocC plugin. CI also runs strict `swift-format` lint over `Package.swift`, `Sources`, and `Tests`. Run the same whole-tree check before pushing:
 
 ```sh
 swift package resolve
 .build/checkouts/Persnicket/bin/ci-lint-setup
-xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Sources Tests
+xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Package.swift Sources Tests
+```
+
+## Build documentation locally
+
+With `.dev-tooling` enabled, build the combined DocC documentation with warnings escalated to errors (matching the `Documentation` CI check):
+
+```sh
+rm -rf ./docs
+swift package --allow-writing-to-directory ./docs \
+  generate-documentation \
+  --target SwiduxRevenueCatPaywall \
+  --target SwiduxRevenueCatPaywallUI \
+  --enable-experimental-combined-documentation \
+  --disable-indexing \
+  --transform-for-static-hosting \
+  --hosting-base-path /SwiduxRevenueCatPaywall \
+  --warnings-as-errors \
+  --output-path ./docs
+```
+
+## Run tests
+
+```sh
+Scripts/verify-dependency-floors-tests.sh
+swift test
 ```
 
 ## If you already built without the sentinel

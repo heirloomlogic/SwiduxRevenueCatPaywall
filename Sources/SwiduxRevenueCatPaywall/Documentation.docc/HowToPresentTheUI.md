@@ -41,7 +41,7 @@ struct RootView: View {
 
 The closure receives each `PaywallAction` emitted by the UI and lifts it into your root action. Attach the modifier once, to one app-wide presentation host. Do not attach it inside content created for every `WindowGroup` window or scene: the shared `PaywallState` request would make every copy present. In a multi-window app, choose one scene, such as the primary app or settings window, to own paywall presentation.
 
-Both paywall-presenting modifiers accept `displayCloseButton:` (default `true`), `fonts:`, `presentationStyle:`, and `onEvent:`. See <doc:PlatformBehavior> before turning off the close button.
+Both paywall-presenting modifiers accept `offeringIdentifier:`, `displayCloseButton:` (default `true`), `fonts:`, `presentationStyle:`, `purchaseLogic:`, and `onEvent:`. Passing custom `fonts:` requires `import RevenueCatUI` for `PaywallFontProvider`. See <doc:PlatformBehavior> before turning off the close button.
 
 Use `onEvent` for analytics or app actions that distinguish purchase completion, cancellation, failure, restore completion, and restore failure. Its values contain only package-owned types and Foundation fields:
 
@@ -79,7 +79,7 @@ ContentView()
     )
 ```
 
-RevenueCatUI requires both handlers in `.myApp` mode. The modifier always supplies them, so presenting without `purchaseLogic` returns a configuration error when the user tries to purchase or restore instead of triggering RevenueCatUI's Release-build trap. The purchase closure returns the original `Product.PurchaseResult`; the package reports it to RevenueCat and then finishes a verified transaction. A pending purchase stays open with a pending message. The restore closure refreshes StoreKit first, and the package then synchronizes RevenueCat and reports whether it found an active subscription or non-subscription.
+RevenueCatUI requires both handlers in `.myApp` mode. The modifier always supplies them, so presenting without `purchaseLogic` returns a configuration error when the user tries to purchase or restore instead of triggering RevenueCatUI's Release-build trap. The purchase closure returns the original `Product.PurchaseResult`; the package reports a verified purchase to RevenueCat and then finishes the verified transaction. A pending purchase stays open with a pending message. The restore closure refreshes StoreKit first, and the package then runs `restorePurchases()` on RevenueCat, rejects failed entitlement verification, and reports whether it found an active entitlement or subscription.
 
 The bundled observer-mode UI accepts StoreKit 2 products. A `.myApp` configuration pinned to StoreKit 1 can still use `RevenueCatPaywallService`, but it needs a custom paywall because `RevenueCatPaywallPurchaseLogic` does not expose `SKProduct` or `SKPaymentTransaction`.
 

@@ -3,22 +3,31 @@
 import Foundation
 import PackageDescription
 
+let librarySwiftSettings: [SwiftSetting] = [
+    .enableUpcomingFeature("ExistentialAny"),
+    .enableUpcomingFeature("InternalImportsByDefault"),
+]
+
 let package = Package(
     name: "SwiduxRevenueCatPaywall",
     platforms: [
         .macOS(.v15),
         .iOS(.v18),
+        .tvOS(.v18),
+        .watchOS(.v11),
+        .visionOS(.v2),
+        .macCatalyst(.v18),
     ],
     products: [
         .library(name: "SwiduxRevenueCatPaywall", targets: ["SwiduxRevenueCatPaywall"]),
         .library(name: "SwiduxRevenueCatPaywallUI", targets: ["SwiduxRevenueCatPaywallUI"]),
     ],
     dependencies: [
-        // 1.10.0 is the published Swidux version pinned and exercised by this package.
-        .package(url: "https://github.com/HeirloomLogic/Swidux", from: "1.10.0"),
+        // TODO(3.0): switch to `from: "3.0.0"` once Swidux 3.0.0 is tagged.
+        .package(url: "https://github.com/HeirloomLogic/Swidux", branch: "main"),
         // 5.90.1 stopped the SDK from delivering a previous user's CustomerInfo after an identity
-        // change (RevenueCat/purchases-ios#7758). Below it, `RevenueCatPaywall.logIn` can race a
-        // stale anonymous fetch and report a paying user as free.
+        // change (RevenueCat/purchases-ios#7758). Below it, `logIn` can race a stale anonymous
+        // fetch and report a paying user as free.
         .package(url: "https://github.com/RevenueCat/purchases-ios-spm", from: "5.90.1"),
     ],
     targets: [
@@ -27,15 +36,19 @@ let package = Package(
             dependencies: [
                 .product(name: "SwiduxPaywall", package: "Swidux"),
                 .product(name: "RevenueCat", package: "purchases-ios-spm"),
-            ]
+            ],
+            swiftSettings: librarySwiftSettings
         ),
         .target(
             name: "SwiduxRevenueCatPaywallUI",
             dependencies: [
                 "SwiduxRevenueCatPaywall",
+                .product(name: "Swidux", package: "Swidux"),
                 .product(name: "SwiduxPaywall", package: "Swidux"),
+                .product(name: "RevenueCat", package: "purchases-ios-spm"),
                 .product(name: "RevenueCatUI", package: "purchases-ios-spm"),
-            ]
+            ],
+            swiftSettings: librarySwiftSettings
         ),
         .testTarget(
             name: "SwiduxRevenueCatPaywallTests",
@@ -49,10 +62,23 @@ let package = Package(
         .testTarget(
             name: "SwiduxRevenueCatPaywallUITests",
             dependencies: [
+                "SwiduxRevenueCatPaywall",
                 "SwiduxRevenueCatPaywallUI",
+                .product(name: "Swidux", package: "Swidux"),
                 .product(name: "SwiduxPaywall", package: "Swidux"),
                 .product(name: "RevenueCat", package: "purchases-ios-spm"),
+                .product(name: "RevenueCatUI", package: "purchases-ios-spm"),
             ]
+        ),
+        .testTarget(
+            name: "SwiduxRevenueCatPaywallMainActorConsumerTests",
+            dependencies: [
+                "SwiduxRevenueCatPaywall",
+                "SwiduxRevenueCatPaywallUI",
+                .product(name: "Swidux", package: "Swidux"),
+                .product(name: "SwiduxPaywall", package: "Swidux"),
+            ],
+            swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
     ]
 )
@@ -80,8 +106,16 @@ let devSentinel = packageDir.appendingPathComponent(".dev-tooling").path
 
 if FileManager.default.fileExists(atPath: devSentinel) {
     package.dependencies += [
-        .package(url: "https://github.com/HeirloomLogic/Persnicket", from: "2.0.0"),
-        .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.5.0"),
+        // swift-docc-plugin 1.5.0
+        .package(
+            url: "https://github.com/apple/swift-docc-plugin",
+            revision: "647c708be89f834fa6a6d4945442793a77ddf5b6"
+        ),
+        // Persnicket 2.2.0
+        .package(
+            url: "https://github.com/HeirloomLogic/Persnicket",
+            revision: "06bda7e73c3e4d1358f1e612225716bfaf17cca6"
+        ),
     ]
     for target in package.targets where target.type == .regular || target.type == .test {
         target.plugins = (target.plugins ?? []) + [.plugin(name: "Persnoop", package: "Persnicket")]

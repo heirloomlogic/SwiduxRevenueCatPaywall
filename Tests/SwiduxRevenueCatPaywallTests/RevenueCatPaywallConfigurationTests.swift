@@ -5,7 +5,6 @@
 
 import Foundation
 import RevenueCat
-import StoreKit
 import SwiduxPaywall
 import Testing
 
@@ -28,76 +27,12 @@ struct RevenueCatPaywallLogLevelTests {
     }
 }
 
-// The RevenueCat counterparts of the three mirrors below are public Int enums without a
-// Sendable conformance, so they can't ride along as parameterized-test arguments the way
-// RevenueCat.LogLevel does above — each mirror is asserted case by case in a single body.
-
 @Suite("RevenueCatPaywall.EntitlementVerification mirror")
 struct RevenueCatPaywallEntitlementVerificationTests {
     @Test("Every mirrored case maps to its EntitlementVerificationMode counterpart")
     func mapsCorrectly() {
         #expect(RevenueCatPaywall.EntitlementVerification.disabled.rcValue == .disabled)
         #expect(RevenueCatPaywall.EntitlementVerification.informational.rcValue == .informational)
-    }
-}
-
-@Suite("RevenueCatPaywall.PurchasesCompletedBy mirror")
-struct RevenueCatPaywallPurchasesCompletedByTests {
-    @Test("Every mirrored case maps to its PurchasesAreCompletedBy counterpart")
-    func mapsCorrectly() {
-        #expect(RevenueCatPaywall.PurchasesCompletedBy.revenueCat.rcValue == .revenueCat)
-        #expect(RevenueCatPaywall.PurchasesCompletedBy.myApp.rcValue == .myApp)
-    }
-}
-
-@Suite("RevenueCatPaywall.StoreKitVersion mirror")
-struct RevenueCatPaywallStoreKitVersionTests {
-    @Test("Every mirrored case maps to its RevenueCat.StoreKitVersion counterpart")
-    func mapsCorrectly() {
-        #expect(RevenueCatPaywall.StoreKitVersion.storeKit1.rcValue == .storeKit1)
-        #expect(RevenueCatPaywall.StoreKitVersion.storeKit2.rcValue == .storeKit2)
-    }
-}
-
-@Suite("RevenueCatPaywall.storeKitSelection")
-struct RevenueCatPaywallStoreKitSelectionTests {
-    // `Purchases.configure` is once-per-process, so only one end-to-end configure path can run
-    // in this suite. The coupled purchasesAreCompletedBy/storeKitVersion forwarding is therefore
-    // covered here at the decision level, through the pure `storeKitSelection` function.
-    @Test("Completion override without a pinned version forwards the SDK default (StoreKit 2)")
-    func completedByWithoutVersionForwardsDefault() {
-        let selection = RevenueCatPaywall.storeKitSelection(
-            purchasesAreCompletedBy: .myApp,
-            storeKitVersion: nil
-        )
-        #expect(selection == .completedBy(.myApp, .storeKit2))
-    }
-
-    @Test("Completion override with a pinned version forwards both")
-    func completedByWithVersionForwardsBoth() {
-        let selection = RevenueCatPaywall.storeKitSelection(
-            purchasesAreCompletedBy: .revenueCat,
-            storeKitVersion: .storeKit1
-        )
-        #expect(selection == .completedBy(.revenueCat, .storeKit1))
-    }
-
-    @Test("A pinned version without a completion override forwards only the version")
-    func versionOnlyForwardsVersion() {
-        let selection = RevenueCatPaywall.storeKitSelection(
-            purchasesAreCompletedBy: nil,
-            storeKitVersion: .storeKit1
-        )
-        #expect(selection == .storeKitVersion(.storeKit1))
-    }
-
-    @Test("Neither parameter leaves the builder at SDK defaults")
-    func neitherLeavesSDKDefaults() {
-        let selection = RevenueCatPaywall.storeKitSelection(
-            purchasesAreCompletedBy: nil,
-            storeKitVersion: nil
-        )
-        #expect(selection == .sdkDefault)
     }
 }
 
@@ -113,30 +48,75 @@ struct RevenueCatPaywallAPIKeyTests {
         #expect(RevenueCatPaywall.apiKeyProblem(key) == .empty)
     }
 
-    @Test("Secret keys are flagged, even with surrounding whitespace", arguments: ["sk_AbC123", " sk_AbC123\n"])
+    @Test(
+        "Secret keys are flagged, even with surrounding whitespace or uppercase",
+        arguments: ["sk_AbC123", " sk_AbC123\n", "SK_AbC123"]
+    )
     func secretKeysFlagged(key: String) {
         #expect(RevenueCatPaywall.apiKeyProblem(key) == .secret)
+    }
+
+    @Test("validatedAPIKey rejects empty and secret keys and trims valid keys")
+    func validatedAPIKeyRejectsInvalidAndTrimsValid() {
+        var reported: [RevenueCatPaywall.APIKeyProblem] = []
+        #expect(RevenueCatPaywall.validatedAPIKey("   ", onProblem: { reported.append($0) }) == nil)
+        #expect(
+            RevenueCatPaywall.validatedAPIKey("sk_secret", onProblem: { reported.append($0) })
+                == nil
+        )
+        #expect(
+            RevenueCatPaywall.validatedAPIKey(" appl_valid\n", onProblem: { reported.append($0) })
+                == "appl_valid"
+        )
+        #expect(reported == [.empty, .secret])
+    }
+
+    @Test("entitlementIDProblem flags empty or whitespace-only identifiers")
+    func entitlementIDValidation() {
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(
+                entitlementID: "pro",
+                permanentLicenseEntitlementID: nil
+            ) == nil
+        )
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(
+                entitlementID: "pro",
+                permanentLicenseEntitlementID: "lifetime"
+            ) == nil
+        )
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(
+                entitlementID: "",
+                permanentLicenseEntitlementID: nil
+            ) != nil
+        )
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(
+                entitlementID: "   ",
+                permanentLicenseEntitlementID: nil
+            ) != nil
+        )
+        #expect(
+            RevenueCatPaywallService.entitlementIDProblem(
+                entitlementID: "pro",
+                permanentLicenseEntitlementID: " "
+            ) != nil
+        )
     }
 }
 
 @Suite("RevenueCatPaywall.configure", .serialized)
 @MainActor
 struct RevenueCatPaywallConfigureTests {
-    /// `Purchases.isConfigured` is process-wide state with no public deconfigure path. This test
-    /// runs the full configure / repeat-configure sequence in a single test body so it doesn't
-    /// depend on cross-test ordering.
-    ///
-    /// The SDK is configured against an ephemeral `UserDefaults` suite (cleared below) so its
-    /// cache never lands in the test host's standard defaults. The fake key does trigger
-    /// background SDK requests that fail; that network noise is unavoidable without dependency
-    /// injection into the SDK, and nothing here awaits those requests.
     @Test("Service calls fail safely before configure and recover after configure")
     func configuresOnceAndIgnoresRepeats() async throws {
         let suiteName = "com.heirloomlogic.SwiduxRevenueCatPaywallTests.configure"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        #expect(!Purchases.isConfigured, "Test must run before any other configure call in the process.")
+        #expect(!RevenueCatPaywall.isConfigured, "Test must run before any other configure call.")
+        #expect(RevenueCatPaywall.currentIdentity == nil)
         let service = RevenueCatPaywallService(entitlementID: "pro")
 
         await #expect(throws: RevenueCatPaywallError.notConfigured) {
@@ -145,37 +125,70 @@ struct RevenueCatPaywallConfigureTests {
         await #expect(throws: RevenueCatPaywallError.notConfigured) {
             try await service.restorePurchases()
         }
+        do {
+            _ = try await service.logIn(appUserID: "member")
+            Issue.record("Expected logIn before configure to throw")
+        } catch {
+            #expect(error.operation == .logIn)
+            #expect(error.reason == .notConfigured)
+            #expect(error.identityBefore == nil)
+            #expect(error.identityAfter == nil)
+            #expect(!error.identityChanged)
+        }
+        do {
+            _ = try await service.logOut()
+            Issue.record("Expected logOut before configure to throw")
+        } catch {
+            #expect(error.operation == .logOut)
+            #expect(error.reason == .notConfigured)
+            #expect(error.identityBefore == nil)
+            #expect(error.identityAfter == nil)
+            #expect(!error.identityChanged)
+        }
         var earlyIterator = service.customerInfoStream().makeAsyncIterator()
         #expect(await earlyIterator.next() == nil)
 
+        #if !DEBUG
+        RevenueCatPaywall.configure(apiKey: "   ", userDefaults: defaults)
+        RevenueCatPaywall.configure(apiKey: "sk_secret_key", userDefaults: defaults)
+        #expect(!RevenueCatPaywall.isConfigured)
+        #expect(RevenueCatPaywall.currentIdentity == nil)
+        #endif
+
         RevenueCatPaywall.configure(
-            apiKey: "test_api_key",
+            apiKey: "appl_test_api_key",
             appUserID: "test_user",
             userDefaults: defaults,
             logLevel: .debug,
-            entitlementVerification: .informational,
-            purchasesAreCompletedBy: .myApp
+            entitlementVerification: .informational
         )
 
-        #expect(Purchases.isConfigured)
+        #expect(RevenueCatPaywall.isConfigured)
+        #expect(RevenueCatPaywall.currentIdentity == .appUserID("test_user"))
         #expect(Purchases.shared.appUserID == "test_user")
         #expect(Purchases.logLevel == .debug)
-        #expect(Purchases.shared.purchasesAreCompletedBy == .myApp)
+        #expect(RevenueCatPaywall.entitlementVerification == .informational)
 
         let retryResult = await probeFirstResult(of: service.customerInfoStream())
-        #expect(retryResult != .finished, "A stream started after configuration must use RevenueCat's live stream.")
+        #expect(
+            retryResult != .finished,
+            "A stream started after configuration must use RevenueCat's live stream."
+        )
 
         let firstInstance = ObjectIdentifier(Purchases.shared)
 
         RevenueCatPaywall.configure(
-            apiKey: "different_key",
+            apiKey: "appl_different_key",
             appUserID: "different_user",
-            logLevel: .error
+            logLevel: .error,
+            entitlementVerification: .disabled
         )
 
-        #expect(ObjectIdentifier(Purchases.shared) == firstInstance, "Repeat configure must be a no-op.")
-        #expect(Purchases.shared.appUserID == "test_user", "appUserID must remain from the first configure.")
-        #expect(Purchases.logLevel == .debug, "logLevel must remain from the first configure.")
+        #expect(ObjectIdentifier(Purchases.shared) == firstInstance)
+        #expect(Purchases.shared.appUserID == "test_user")
+        #expect(RevenueCatPaywall.currentIdentity == .appUserID("test_user"))
+        #expect(Purchases.logLevel == .debug)
+        #expect(RevenueCatPaywall.entitlementVerification == .informational)
     }
 }
 
@@ -207,13 +220,19 @@ private func probeFirstResult(
 @Suite("RevenueCatPaywallService identity", .serialized)
 @MainActor
 struct RevenueCatPaywallIdentityTests {
-    private let service = RevenueCatPaywallService(entitlementID: "pro")
+    private let service = RevenueCatPaywallService(
+        entitlementID: "pro",
+        permanentLicenseEntitlementID: nil,
+        identityGate: RevenueCatIdentityOperationGate(),
+        verificationPolicy: { .informational }
+    )
 
     @Test("Login returns the new identity and its mapped entitlement snapshot")
     func loginReturnsSnapshot() async throws {
         var identity = RevenueCatPaywallIdentity.anonymous
 
         let result = try await service.logIn(
+            appUserID: "member",
             currentIdentity: { identity },
             operation: {
                 identity = .appUserID("member")
@@ -226,6 +245,40 @@ struct RevenueCatPaywallIdentityTests {
         #expect(result.identity == .appUserID("member"))
         #expect(result.identityChanged)
         #expect(result.snapshot == EntitlementSnapshot(isPro: true))
+    }
+
+    @Test("Blank appUserID rejects login without advancing generation or calling SDK", arguments: ["", "   \n"])
+    func blankAppUserIDRejectedWithoutBreakingFence(blankID: String) async throws {
+        let gate = RevenueCatIdentityOperationGate()
+        let service = RevenueCatPaywallService(
+            entitlementID: "pro",
+            permanentLicenseEntitlementID: nil,
+            identityGate: gate,
+            verificationPolicy: { .informational }
+        )
+        let fence = try #require(await gate.idleFence(appUserID: { "member" }))
+        var operationCalled = false
+
+        do {
+            _ = try await service.logIn(
+                appUserID: blankID,
+                currentIdentity: { .appUserID("member") },
+                operation: {
+                    operationCalled = true
+                    return makeCustomerInfo(entitlements: [:])
+                }
+            )
+            Issue.record("Expected blank appUserID to throw")
+        } catch {
+            #expect(error.operation == .logIn)
+            #expect(error.reason == .invalidAppUserID)
+            #expect(error.identityBefore == .appUserID("member"))
+            #expect(error.identityAfter == .appUserID("member"))
+            #expect(!error.identityChanged)
+        }
+
+        #expect(!operationCalled)
+        #expect(fence.holds, "Rejected blank login must not invalidate active fences.")
     }
 
     @Test("Logout returns the anonymous identity and its mapped entitlement snapshot")
@@ -297,6 +350,7 @@ struct RevenueCatPaywallIdentityTests {
 
         do {
             _ = try await service.logIn(
+                appUserID: "member",
                 currentIdentity: { identity },
                 operation: {
                     identity = .appUserID("member")
@@ -314,35 +368,56 @@ struct RevenueCatPaywallIdentityTests {
     }
 
     @Test(
-        "Overlapping service calls keep each snapshot and failure with its own identity", arguments: [false, true],
-        [false, true])
+        "Overlapping service calls keep each snapshot and failure with its own identity",
+        arguments: [false, true],
+        [false, true]
+    )
     func overlappingServiceCalls(firstFails: Bool, secondLogsOut: Bool) async throws {
+        let gate = RevenueCatIdentityOperationGate()
+        let firstService = RevenueCatPaywallService(
+            entitlementID: "pro",
+            permanentLicenseEntitlementID: nil,
+            identityGate: gate
+        )
+        let secondService = RevenueCatPaywallService(
+            entitlementID: "pro",
+            permanentLicenseEntitlementID: nil,
+            identityGate: gate
+        )
         var identity = RevenueCatPaywallIdentity.anonymous
         let (firstStarted, started) = AsyncStream<Void>.makeStream()
         let (releaseFirst, release) = AsyncStream<Void>.makeStream()
         let (secondStarted, secondAttempted) = AsyncStream<Void>.makeStream()
         var secondEntered = false
+
         let first = Task { @MainActor in
-            try await service.logIn(
+            try await firstService.logIn(
+                appUserID: "first",
                 currentIdentity: { identity },
                 operation: {
                     identity = .appUserID("first")
                     started.yield(())
                     for await _ in releaseFirst { break }
                     if firstFails {
-                        throw NSError(domain: ErrorCode.errorDomain, code: ErrorCode.networkError.rawValue)
+                        throw NSError(
+                            domain: ErrorCode.errorDomain,
+                            code: ErrorCode.networkError.rawValue
+                        )
                     }
-                    return makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)])
+                    return makeCustomerInfo(
+                        entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)]
+                    )
                 }
             )
         }
         for await _ in firstStarted { break }
-        let secondService = RevenueCatPaywallService(entitlementID: "pro")
+
         let second = Task { @MainActor in
             secondAttempted.yield(())
             if secondLogsOut {
                 return try await secondService.logOut(
-                    currentIdentity: { identity }, cachedCustomerInfo: { nil },
+                    currentIdentity: { identity },
+                    cachedCustomerInfo: { nil },
                     operation: {
                         secondEntered = true
                         identity = .anonymous
@@ -351,6 +426,7 @@ struct RevenueCatPaywallIdentityTests {
                 )
             }
             return try await secondService.logIn(
+                appUserID: "second",
                 currentIdentity: { identity },
                 operation: {
                     secondEntered = true
@@ -361,6 +437,7 @@ struct RevenueCatPaywallIdentityTests {
         }
         for await _ in secondStarted { break }
         #expect(!secondEntered)
+
         release.yield(())
         do {
             let result = try await first.value
@@ -381,90 +458,118 @@ struct RevenueCatPaywallIdentityTests {
     }
 
     @Test(
-        "Namespace and service calls share serialization, including failures and anonymous guards",
-        arguments: [false, true], [false, true])
-    func legacyAndServiceCalls(legacyFirst: Bool, firstFails: Bool) async throws {
-        var identity = RevenueCatPaywallIdentity.anonymous
+        "Cancelling a queued login or logout throws .cancelled without invoking the SDK operation",
+        arguments: [false, true]
+    )
+    func cancelledQueuedIdentityOpDoesNotRunSDK(secondIsLogOut: Bool) async {
+        let gate = RevenueCatIdentityOperationGate()
+        let service = RevenueCatPaywallService(
+            entitlementID: "pro",
+            permanentLicenseEntitlementID: nil,
+            identityGate: gate
+        )
         let (firstStarted, started) = AsyncStream<Void>.makeStream()
         let (releaseFirst, release) = AsyncStream<Void>.makeStream()
-        let (secondStarted, secondAttempted) = AsyncStream<Void>.makeStream()
-        var secondEntered = false
+        var secondRan = false
+
         let first = Task { @MainActor in
-            @MainActor func operation() async throws -> CustomerInfo {
-                started.yield(())
-                for await _ in releaseFirst { break }
-                identity = .appUserID("first")
-                if firstFails {
-                    throw NSError(domain: ErrorCode.errorDomain, code: ErrorCode.networkError.rawValue)
+            try await service.logIn(
+                appUserID: "A",
+                currentIdentity: { .anonymous },
+                operation: {
+                    started.yield(())
+                    for await _ in releaseFirst { break }
+                    return makeCustomerInfo(entitlements: [:])
                 }
-                return makeCustomerInfo(entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)])
-            }
-            if legacyFirst {
-                try await RevenueCatPaywall.performLegacyIdentityOperation(
-                    .logIn, currentIdentity: { identity }, operation: { _ = try await operation() }
-                )
-            } else {
-                let result = try await service.logIn(currentIdentity: { identity }, operation: operation)
-                #expect(result.identity == .appUserID("first"))
-                #expect(result.snapshot?.isPro == true)
-            }
+            )
         }
         for await _ in firstStarted { break }
+
         let second = Task { @MainActor in
-            secondAttempted.yield(())
-            @MainActor func operation() async throws -> CustomerInfo {
-                secondEntered = true
-                identity = .anonymous
-                return makeCustomerInfo(entitlements: [:])
-            }
-            if legacyFirst {
-                let result = try await service.logOut(
-                    currentIdentity: { identity }, cachedCustomerInfo: { nil }, operation: operation
-                )
-                #expect(result.identity == .anonymous)
-                #expect(result.identityChanged)
-                #expect(result.snapshot?.isPro == false)
-            } else {
-                try await RevenueCatPaywall.performLegacyIdentityOperation(
-                    .logOut, currentIdentity: { identity }, operation: { _ = try await operation() }
+            if secondIsLogOut {
+                return try await service.logOut(
+                    currentIdentity: { .appUserID("A") },
+                    cachedCustomerInfo: { nil },
+                    operation: {
+                        secondRan = true
+                        return makeCustomerInfo(entitlements: [:])
+                    }
                 )
             }
+            return try await service.logIn(
+                appUserID: "B",
+                currentIdentity: { .appUserID("A") },
+                operation: {
+                    secondRan = true
+                    return makeCustomerInfo(entitlements: [:])
+                }
+            )
         }
-        for await _ in secondStarted { break }
-        #expect(!secondEntered)
-        release.yield(())
+        await Task.yield()
+        second.cancel()
+
         do {
-            try await first.value
-            #expect(!firstFails)
+            _ = try await second.value
+            Issue.record("Expected cancelled identity op to throw")
         } catch let error as RevenueCatPaywallIdentityError {
-            #expect(firstFails)
-            #expect(error.identityBefore == .anonymous)
-            #expect(error.identityAfter == .appUserID("first"))
-            #expect(error.identityChanged)
+            #expect(error.operation == (secondIsLogOut ? .logOut : .logIn))
+            #expect(error.reason == .cancelled)
+            #expect(!error.identityChanged)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
         }
-        try await second.value
-        #expect(secondEntered)
-        #expect(identity == .anonymous)
+        #expect(!secondRan)
+
+        release.yield(())
+        _ = try? await first.value
     }
 
     @Test(
-        "Anonymous logout maps cached customer info under the configured verification policy",
-        arguments: [RevenueCat.VerificationResult.verified, .notRequested, .failed])
-    func anonymousLogoutCachedSnapshot(verification: RevenueCat.VerificationResult) async throws {
-        let result = try await service.logOut(
+        "Anonymous logout maps verified cached customer info as .cache and rejects failed or unverified entries"
+    )
+    func anonymousLogoutCachedSnapshotVerification() async throws {
+        let verified = try await service.logOut(
             currentIdentity: { .anonymous },
             cachedCustomerInfo: {
                 makeCustomerInfo(
-                    entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)], verification: verification)
+                    entitlements: ["pro": makeEntitlement(id: "pro", isActive: true, verification: .verified)],
+                    verification: .verified
+                )
             },
             operation: {
                 Issue.record("Already-anonymous logout must not call the SDK")
                 return makeCustomerInfo(entitlements: [:])
             }
         )
-        #expect(result.identity == .anonymous)
-        #expect(!result.identityChanged)
-        #expect(result.snapshot?.isPro == (verification == .failed ? nil : true))
+        #expect(verified.identity == .anonymous)
+        #expect(!verified.identityChanged)
+        #expect(verified.snapshot == EntitlementSnapshot(isPro: true, source: .cache))
+
+        for rejectedVerification in [VerificationResult.failed, .notRequested] {
+            do {
+                _ = try await service.logOut(
+                    currentIdentity: { .anonymous },
+                    cachedCustomerInfo: {
+                        makeCustomerInfo(
+                            entitlements: [
+                                "pro": makeEntitlement(
+                                    id: "pro",
+                                    isActive: true,
+                                    verification: rejectedVerification
+                                )
+                            ],
+                            verification: rejectedVerification
+                        )
+                    },
+                    operation: { makeCustomerInfo(entitlements: [:]) }
+                )
+                Issue.record("Expected verification failure for \(rejectedVerification)")
+            } catch {
+                #expect(error.operation == .logOut)
+                #expect(error.reason == .verificationFailed)
+                #expect(!error.identityChanged)
+            }
+        }
     }
 
     @Test("RevenueCat identity error codes map to package reasons")
@@ -478,40 +583,40 @@ struct RevenueCatPaywallIdentityTests {
         #expect(reason(.invalidAppUserIdError) == .invalidAppUserID)
         #expect(reason(.networkError) == .networkUnavailable)
         #expect(reason(.offlineConnectionError) == .networkUnavailable)
+        #expect(reason(.apiEndpointBlockedError) == .networkUnavailable)
         #expect(reason(.signatureVerificationFailed) == .verificationFailed)
         #expect(reason(.configurationError) == .configuration)
+        #expect(reason(.invalidCredentialsError) == .configuration)
+        #expect(reason(.unsupportedError) == .configuration)
+        #expect(reason(.featureNotAvailableInCustomEntitlementsComputationMode) == .configuration)
         #expect(reason(.unknownError) == .providerFailure)
-    }
-}
-
-@Suite("RevenueCatPaywall.recordPurchase")
-struct RecordPurchaseTests {
-    @Test("Forwards the StoreKit result through the package bridge")
-    func forwardsPurchaseResult() async throws {
-        let recorder = PurchaseResultRecorder()
-
-        try await RevenueCatPaywall.recordPurchase(
-            .pending,
-            using: { result in
-                recorder.record(result)
-            }
+        #expect(
+            RevenueCatPaywallService.identityFailureReason(from: CancellationError()) == .cancelled
         )
-
-        #expect(recorder.recordedPending)
-    }
-}
-
-private final class PurchaseResultRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending = false
-
-    func record(_ result: Product.PurchaseResult) {
-        lock.withLock {
-            if case .pending = result { pending = true }
-        }
+        #expect(
+            RevenueCatPaywallService.identityFailureReason(
+                from: RevenueCatPaywallError.verificationFailed
+            ) == .verificationFailed
+        )
+        #expect(
+            RevenueCatPaywallService.identityFailureReason(
+                from: NSError(domain: "OtherDomain", code: 1)
+            ) == .providerFailure
+        )
     }
 
-    var recordedPending: Bool {
-        lock.withLock { pending }
+    @Test("RevenueCatPaywallIdentityResult conforms to Hashable")
+    func identityResultIsHashable() {
+        let first = RevenueCatPaywallIdentityResult(
+            identity: .appUserID("a"),
+            snapshot: EntitlementSnapshot(isPro: true),
+            identityChanged: true
+        )
+        let second = RevenueCatPaywallIdentityResult(
+            identity: .appUserID("a"),
+            snapshot: EntitlementSnapshot(isPro: true),
+            identityChanged: true
+        )
+        #expect(Set([first, second]).count == 1)
     }
 }

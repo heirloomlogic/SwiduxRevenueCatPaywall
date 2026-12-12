@@ -12,9 +12,6 @@ import Testing
 
 @testable import SwiduxRevenueCatPaywall
 
-// Account A has pro; account B and the anonymous user do not. Every scenario delivers A's pro
-// entitlement late and checks that it never reaches the identity that replaced A. Each test uses
-// its own identity gate so identity operations in parallel suites cannot change the outcome.
 @Suite("RevenueCatPaywallService identity fence", .timeLimit(.minutes(1)))
 @MainActor
 struct IdentityFenceTests {
@@ -37,10 +34,11 @@ struct IdentityFenceTests {
             switch self {
             case .logInToB:
                 let result = try? await service.logIn(
+                    appUserID: "B",
                     currentIdentity: { user.identity },
                     operation: {
                         user.set("B")
-                        return freeInfo()
+                        return freeInfo(for: "B")
                     }
                 )
                 #expect(result?.identity == .appUserID("B"))
@@ -50,7 +48,7 @@ struct IdentityFenceTests {
                     cachedCustomerInfo: { nil },
                     operation: {
                         user.set(anonymousID)
-                        return freeInfo()
+                        return freeInfo(for: anonymousID)
                     }
                 )
                 #expect(result?.identity == .anonymous)
@@ -81,7 +79,12 @@ struct IdentityFenceTests {
     private let gate = RevenueCatIdentityOperationGate()
 
     private var service: RevenueCatPaywallService {
-        RevenueCatPaywallService(entitlementID: "pro", permanentLicenseEntitlementID: nil, identityGate: gate)
+        RevenueCatPaywallService(
+            entitlementID: "pro",
+            permanentLicenseEntitlementID: nil,
+            identityGate: gate,
+            verificationPolicy: { .informational }
+        )
     }
 
     // MARK: Reads and restores
@@ -93,8 +96,10 @@ struct IdentityFenceTests {
         #expect(snapshot.isPro)
     }
 
-    // Reads and restores share `fencedSnapshot`, so this covers both public entry points.
-    @Test("A read or restore that resolves after the identity changed is discarded", arguments: Transition.allCases)
+    @Test(
+        "A read or restore that resolves after the identity changed is discarded",
+        arguments: Transition.allCases
+    )
     func delayedReadIsDiscarded(_ transition: Transition) async {
         let user = AppUserID("A")
         let service = self.service
@@ -118,6 +123,33 @@ struct IdentityFenceTests {
         await #expect(throws: RevenueCatPaywallError.identityChanged) { try await read.value }
     }
 
+    @Test("A read that fails after the identity changed throws .identityChanged instead of a stale-account error")
+    func delayedReadFailureAfterIdentityChangeThrowsIdentityChanged() async {
+        let user = AppUserID("A")
+        let service = self.service
+        let (fetchStarted, started) = AsyncStream<Void>.makeStream()
+        let (releaseFetch, release) = AsyncStream<Void>.makeStream()
+        let read = Task {
+            try await service.fencedSnapshot(
+                appUserID: { user.current },
+                fetch: {
+                    started.yield(())
+                    for await _ in releaseFetch { break }
+                    throw NSError(
+                        domain: ErrorCode.errorDomain,
+                        code: ErrorCode.networkError.rawValue
+                    )
+                }
+            )
+        }
+        for await _ in fetchStarted { break }
+
+        await Transition.logInToB.perform(service: service, user: user)
+        release.yield(())
+
+        await #expect(throws: RevenueCatPaywallError.identityChanged) { try await read.value }
+    }
+
     @Test("A read that starts during a login waits and reads the new identity")
     func readDuringLoginWaits() async throws {
         let user = AppUserID("A")
@@ -128,12 +160,13 @@ struct IdentityFenceTests {
         let fetchedFor = Mutex<String?>(nil)
         let login = Task {
             try await service.logIn(
+                appUserID: "B",
                 currentIdentity: { user.identity },
                 operation: {
                     started.yield(())
                     for await _ in releaseLogin { break }
                     user.set("B")
-                    return freeInfo()
+                    return freeInfo(for: "B")
                 }
             )
         }
@@ -144,7 +177,7 @@ struct IdentityFenceTests {
                 appUserID: { user.current },
                 fetch: {
                     fetchedFor.withLock { $0 = user.current }
-                    return user.current == "A" ? proInfo() : freeInfo()
+                    return user.current == "A" ? proInfo() : freeInfo(for: user.current)
                 }
             )
         }
@@ -157,6 +190,46 @@ struct IdentityFenceTests {
 
         #expect(fetchedFor.withLock { $0 } == "B")
         #expect(!snapshot.isPro)
+    }
+
+    @Test("A cancelled waiting read unblocks immediately before login releases the gate")
+    func cancelledWaitingReadUnblocksImmediately() async {
+        let user = AppUserID("A")
+        let service = self.service
+        let (loginStarted, started) = AsyncStream<Void>.makeStream()
+        let (releaseLogin, release) = AsyncStream<Void>.makeStream()
+        let readEnteredFetch = Mutex(false)
+
+        let login = Task {
+            try await service.logIn(
+                appUserID: "B",
+                currentIdentity: { user.identity },
+                operation: {
+                    started.yield(())
+                    for await _ in releaseLogin { break }
+                    return freeInfo(for: "B")
+                }
+            )
+        }
+        for await _ in loginStarted { break }
+
+        let read = Task {
+            try await service.fencedSnapshot(
+                appUserID: { user.current },
+                fetch: {
+                    readEnteredFetch.withLock { $0 = true }
+                    return proInfo()
+                }
+            )
+        }
+        await Task.yield()
+        read.cancel()
+
+        await #expect(throws: CancellationError.self) { try await read.value }
+        #expect(!readEnteredFetch.withLock { $0 })
+
+        release.yield(())
+        _ = try? await login.value
     }
 
     @Test("ResilientPaywallService retries a discarded read onto the new identity and never caches A")
@@ -173,7 +246,9 @@ struct IdentityFenceTests {
                     calls += 1
                     return calls
                 }
-                guard call == 1 else { return user.current == "A" ? proInfo() : freeInfo() }
+                guard call == 1 else {
+                    return user.current == "A" ? proInfo() : freeInfo(for: user.current)
+                }
                 started.yield(())
                 for await _ in releaseFetch { break }
                 return proInfo()
@@ -191,12 +266,92 @@ struct IdentityFenceTests {
 
         #expect(!snapshot.isPro)
         #expect(calls.withLock { $0 } == 2)
-        #expect(store.value(.lastKnownEntitlement)?.isPro == false)
+        let cached = try await ResilientPaywallService(
+            base: FailingReadService(),
+            store: store,
+            maxAttempts: 1
+        ).customerInfo()
+        #expect(cached == EntitlementSnapshot(isPro: false, source: .cache))
+    }
+
+    @Test("ResilientPaywallService.clearCache() and PaywallPlugin .reset isolate accounts A and B end-to-end")
+    func paywallPluginResetAndClearCacheIsolatesAccounts() async throws {
+        let user = AppUserID("A")
+        let service = self.service
+        let store = InMemoryKeyValueStore()
+        let (delayedStarted, started) = AsyncStream<Void>.makeStream()
+        let (releaseDelayed, release) = AsyncStream<Void>.makeStream()
+        let gateNextFetch = Mutex(false)
+
+        let base = FencedReadService(service: service, user: user) {
+            if gateNextFetch.withLock({ $0 }) {
+                started.yield(())
+                for await _ in releaseDelayed { break }
+                return proInfo()
+            }
+            return user.current == "A" ? proInfo() : freeInfo(for: user.current)
+        }
+        let resilient = ResilientPaywallService(
+            base: base,
+            store: store,
+            maxAttempts: 1,
+            retryBaseDelay: .zero
+        )
+        let cacheProbe = ResilientPaywallService(
+            base: FailingReadService(),
+            store: store,
+            maxAttempts: 1
+        )
+        let plugin = PaywallPlugin<TestAppState, TestAppAction>(
+            state: \.paywall,
+            action: TestAppAction.paywall,
+            extractAction: {
+                if case .paywall(let action) = $0 { return action }
+                return nil
+            },
+            service: resilient
+        )
+        let appStore = Store(
+            initialState: TestAppState(),
+            reducer: { _, _ in nil },
+            plugins: [plugin]
+        )
+        defer { appStore.cancelEffects() }
+
+        // User A gains Pro and populates Keychain cache.
+        appStore.send(.paywall(.refreshCustomerInfo))
+        try await waitUntil { appStore.paywall.isPro && !appStore.paywall.isLoading }
+        #expect(try await cacheProbe.customerInfo() == EntitlementSnapshot(isPro: true, source: .cache))
+
+        // Start a delayed User A read before switching accounts.
+        gateNextFetch.withLock { $0 = true }
+        appStore.send(.paywall(.refreshCustomerInfo))
+        for await _ in delayedStarted { break }
+
+        // Sign out / switch to User B via .paywall(.reset) + login.
+        gateNextFetch.withLock { $0 = false }
+        appStore.send(.paywall(.reset))
+        #expect(!appStore.paywall.isPro)
+        await #expect(throws: FenceProbeError.self) {
+            try await cacheProbe.customerInfo()
+        }
+
+        await Transition.logInToB.perform(service: service, user: user)
+        release.yield(())
+
+        appStore.send(.paywall(.refreshCustomerInfo))
+        try await waitUntil { !appStore.paywall.isLoading }
+
+        #expect(!appStore.paywall.isPro)
+        #expect(try await cacheProbe.customerInfo() == EntitlementSnapshot(isPro: false, source: .cache))
     }
 
     // MARK: Streams
 
-    @Test("A stream value delivered late for A is dropped after the identity changed", arguments: Transition.allCases)
+    @Test(
+        "A stream value delivered late for A is dropped after the identity changed",
+        arguments: Transition.allCases
+    )
     func delayedStreamValueIsDropped(_ transition: Transition) async throws {
         let user = AppUserID("A")
         let upstreams = Upstreams()
@@ -211,15 +366,63 @@ struct IdentityFenceTests {
         await transition.perform(service: service, user: user)
         first.continuation.yield(aInfo)
 
-        // Ends only once the stale subscription, and anything it buffered, was released.
         for await _ in first.ended {}
         let second = try #require(await subscriptions.next())
         upstreams.send(freeInfo(for: user.current), for: user.current, through: second)
         #expect(await snapshots.next()?.isPro == false)
     }
 
-    // RevenueCat replaces the value it replays only when it delivers new customer info to an
-    // observer. An offline logout, or a switch that fetches nothing, leaves A's info in place.
+    @Test("Starting login proactively terminates a silent upstream stream before switching accounts")
+    func loginProactivelyTerminatesSilentUpstream() async throws {
+        let user = AppUserID("A")
+        let upstreams = Upstreams()
+        var subscriptions = upstreams.subscriptions.makeAsyncIterator()
+        var snapshots = mapStream(upstreams: upstreams, user: user).makeAsyncIterator()
+
+        let first = try #require(await subscriptions.next())
+        upstreams.send(proInfo(), for: "A", through: first)
+        #expect(await snapshots.next()?.isPro == true)
+
+        _ = try await service.logIn(
+            appUserID: "B",
+            currentIdentity: { user.identity },
+            operation: {
+                // Completes without touching `first.continuation`, proving `logIn` cancelled
+                // the silent upstream proactively via the generation invalidation hook.
+                for await _ in first.ended {}
+                user.set("B")
+                return freeInfo(for: "B")
+            }
+        )
+
+        let second = try #require(await subscriptions.next())
+        upstreams.send(freeInfo(for: "B"), for: "B", through: second)
+        let nextSnapshot = await snapshots.next()
+        #expect(nextSnapshot?.isPro == false)
+    }
+
+    @Test("Clearing cache proactively terminates a silent upstream stream and resubscribes")
+    func clearCacheProactivelyTerminatesSilentUpstream() async throws {
+        let user = AppUserID("A")
+        let upstreams = Upstreams()
+        var subscriptions = upstreams.subscriptions.makeAsyncIterator()
+        var snapshots = mapStream(upstreams: upstreams, user: user).makeAsyncIterator()
+
+        let first = try #require(await subscriptions.next())
+        upstreams.send(proInfo(), for: "A", through: first)
+        #expect(await snapshots.next()?.isPro == true)
+
+        #expect(service.clearCache())
+        for await _ in first.ended {}
+
+        let second = try #require(await subscriptions.next())
+        let replay = await snapshots.next()
+        #expect(replay?.isPro == true)
+        upstreams.send(freeInfo(for: "A"), for: "A", through: second)
+        let updated = await snapshots.next()
+        #expect(updated?.isPro == false)
+    }
+
     @Test(
         "A resubscription's replay of A's customer info is dropped after the identity changed",
         arguments: Transition.allCases
@@ -239,8 +442,6 @@ struct IdentityFenceTests {
         first.continuation.yield(aInfo)
         for await _ in first.ended {}
 
-        // The second subscription replays A's info. Finishing right behind it makes "dropped"
-        // observable as the stream ending with nothing yielded.
         let second = try #require(await subscriptions.next())
         second.continuation.finish()
         #expect(await snapshots.next() == nil, "A's replayed info must not reach the new identity.")
@@ -265,7 +466,6 @@ struct IdentityFenceTests {
     func replayForCurrentCustomerIsDelivered() async throws {
         let user = AppUserID("B")
         let upstreams = Upstreams()
-        // B's RevenueCat customer began as an anonymous user, so its original ID is not "B".
         upstreams.record(proInfo(for: "$RCAnonymousID:original"), for: "B")
 
         var subscriptions = upstreams.subscriptions.makeAsyncIterator()
@@ -285,14 +485,34 @@ struct IdentityFenceTests {
         let first = try #require(await subscriptions.next())
 
         _ = try await service.logIn(
+            appUserID: "B",
             currentIdentity: { user.identity },
             operation: {
                 upstreams.send(proInfo(), for: "A", through: first)
                 for await _ in first.ended {}
                 user.set("B")
-                return freeInfo()
+                return freeInfo(for: "B")
             }
         )
+
+        let second = try #require(await subscriptions.next())
+        upstreams.send(freeInfo(for: "B"), for: "B", through: second)
+        #expect(await snapshots.next()?.isPro == false)
+    }
+
+    @Test("An upstream stream that finishes right as a fence breaks still resubscribes")
+    func upstreamFinishDuringFenceBreakResubscribes() async throws {
+        let user = AppUserID("A")
+        let upstreams = Upstreams()
+        var subscriptions = upstreams.subscriptions.makeAsyncIterator()
+        var snapshots = mapStream(upstreams: upstreams, user: user).makeAsyncIterator()
+
+        let first = try #require(await subscriptions.next())
+        upstreams.send(proInfo(), for: "A", through: first)
+        #expect(await snapshots.next()?.isPro == true)
+
+        await Transition.logInToB.perform(service: service, user: user)
+        first.continuation.finish()
 
         let second = try #require(await subscriptions.next())
         upstreams.send(freeInfo(for: "B"), for: "B", through: second)
@@ -306,7 +526,8 @@ struct IdentityFenceTests {
             cachedCustomerInfo: { upstreams.cachedCustomerInfo(for: user.current) },
             identityGate: gate,
             entitlementID: "pro",
-            permanentLicenseEntitlementID: nil
+            permanentLicenseEntitlementID: nil,
+            verificationPolicy: { .informational }
         )
     }
 }
@@ -315,7 +536,15 @@ struct IdentityFenceTests {
 
 private let anonymousID = "$RCAnonymousID:test"
 
-/// Customer info for the RevenueCat customer whose original app user ID is `customer`.
+@Swidux
+private nonisolated struct TestAppState: Equatable, Sendable {
+    @Slice var paywall: PaywallState = .init()
+}
+
+private nonisolated enum TestAppAction: Sendable, Equatable {
+    case paywall(PaywallAction)
+}
+
 private func proInfo(for customer: String = "A") -> CustomerInfo {
     makeCustomerInfo(
         entitlements: ["pro": makeEntitlement(id: "pro", isActive: true)],
@@ -327,7 +556,6 @@ private func freeInfo(for customer: String = "test-user") -> CustomerInfo {
     makeCustomerInfo(entitlements: [:], originalAppUserId: customer)
 }
 
-/// The app user ID RevenueCat reports, shared with the `@Sendable` closures under test.
 final class AppUserID: Sendable {
     private let value: Mutex<String>
 
@@ -346,10 +574,6 @@ final class AppUserID: Sendable {
     }
 }
 
-/// Stands in for `Purchases.shared.customerInfoStream` and RevenueCat's per-user customer info
-/// cache. Every subscription is a new stream whose continuation, and a signal for its
-/// termination, is published to the test. Like RevenueCat, a new subscription first replays the
-/// customer info last sent, which an identity change does not clear.
 private final class Upstreams: Sendable {
     struct Subscription: Sendable {
         let continuation: AsyncStream<CustomerInfo>.Continuation
@@ -376,13 +600,11 @@ private final class Upstreams: Sendable {
         return stream
     }
 
-    /// Caches `info` for `appUserID` and makes it the value the next subscription replays.
     func record(_ info: CustomerInfo, for appUserID: String) {
         cache.withLock { $0[appUserID] = info }
         lastSent.withLock { $0 = info }
     }
 
-    /// Records `info`, then delivers it through `subscription`.
     func send(_ info: CustomerInfo, for appUserID: String, through subscription: Subscription) {
         record(info, for: appUserID)
         subscription.continuation.yield(info)
@@ -393,8 +615,14 @@ private final class Upstreams: Sendable {
     }
 }
 
-/// Routes `customerInfo()` through the adapter's fenced read so `ResilientPaywallService` sees the
-/// same results it would from a configured RevenueCat SDK.
+private struct FenceProbeError: Error {}
+
+private struct FailingReadService: PaywallService {
+    func customerInfo() async throws -> EntitlementSnapshot { throw FenceProbeError() }
+    func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { AsyncStream { $0.finish() } }
+    func restorePurchases() async throws -> EntitlementSnapshot { throw FenceProbeError() }
+}
+
 private struct FencedReadService: PaywallService {
     let service: RevenueCatPaywallService
     let user: AppUserID
@@ -405,4 +633,19 @@ private struct FencedReadService: PaywallService {
     }
     func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { AsyncStream { $0.finish() } }
     func restorePurchases() async throws -> EntitlementSnapshot { try await customerInfo() }
+    @discardableResult
+    func clearCache() -> Bool { service.clearCache() }
+}
+
+@MainActor
+private func waitUntil(
+    timeout: Duration = .seconds(2),
+    condition: @escaping @MainActor () -> Bool
+) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while !condition(), clock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(condition(), "Timed out waiting for expected state")
 }

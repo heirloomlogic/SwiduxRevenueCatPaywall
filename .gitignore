@@ -1,7 +1,10 @@
 .build/
+.conductor/
 .dev-tooling
 .DS_Store
+.persnicket-strict
 .swiftpm/
+docs/
 xcuserdata/
 
 # Generated locally by Persnicket's bin/ci-lint-setup; CI creates them fresh each run.

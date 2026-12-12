@@ -1,12 +1,21 @@
 name: Dependency Floors
 
 on:
+  pull_request:
+    paths:
+      - "Package.swift"
+      - "Scripts/verify-dependency-floors.sh"
+      - ".github/workflows/dependency-floors.yml"
   schedule:
     - cron: "17 13 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: dependency-floors-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Keep this aligned with the package's other CI jobs. A scheduled run reports
@@ -23,5 +32,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve and build exact dependency floors
+      - name: Resolve and test exact dependency floors (macOS)
         run: Scripts/verify-dependency-floors.sh
+
+  build-dependency-floors-ios:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve and build exact dependency floors (iOS Simulator)
+        run: Scripts/verify-dependency-floors.sh --ios-build

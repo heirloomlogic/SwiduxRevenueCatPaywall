@@ -1,7 +1,5 @@
 name: Documentation
 
-# Both triggers are kept deliberately: the `if:` guards below split them into two
-# jobs that never run on the same commit, so this is one run per commit already.
 on:
   push:
     branches:
@@ -17,12 +15,11 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.5.app
 
 jobs:
-  # PRs build the docs with diagnostics escalated so broken symbol links and stale
-  # references fail before merge instead of deploying silently broken pages.
+  # PRs and non-main manual dispatches build the docs with diagnostics escalated so broken
+  # symbol links and stale references fail before merge instead of deploying silently broken pages.
   check:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
     runs-on: macos-26
-    # ~3x the observed max (5m13s).
     timeout-minutes: 15
     concurrency:
       group: docs-check-${{ github.ref }}
@@ -31,7 +28,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The DocC command plugin and the resolved SwiftPM dependencies run after
+          # The DocC command plugin and resolved SwiftPM dependencies run after
           # checkout. Persisted credentials would put the GITHUB_TOKEN inside their
           # blast radius. This job does not push — only the deploy job below does.
           persist-credentials: false
@@ -43,42 +40,38 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
-          key: spm-docs-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.resolved') }}
+          key: spm-docs-check-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
-            spm-docs-${{ env.DEVELOPER_DIR }}-
+            spm-docs-check-${{ env.DEVELOPER_DIR }}-
 
       - name: Build Documentation (strict)
         run: |
+          rm -rf ./docs
           swift package --allow-writing-to-directory ./docs \
             generate-documentation \
             --target SwiduxRevenueCatPaywall \
             --target SwiduxRevenueCatPaywallUI \
             --enable-experimental-combined-documentation \
             --disable-indexing \
+            --transform-for-static-hosting \
+            --hosting-base-path /SwiduxRevenueCatPaywall \
             --warnings-as-errors \
             --output-path ./docs
 
-  documentation:
-    if: github.event_name != 'pull_request'
+  build:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: macos-26
-    # Estimated, not measured: this job is skipped on PRs, so no sampled run exists.
-    # Sized from the `check` job plus the deploy step. Tighten once a real duration
-    # is on record.
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
-      contents: write # gh-pages deploy pushes to the repository
+      contents: read
     concurrency:
-      group: pages-deploy
+      group: pages-deploy-build
       cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Safe even though this job deploys: github-pages-deploy-action pushes with
-          # its own `token` input (defaults to github.token) and does not read the
-          # credentials actions/checkout would leave behind. Dropping them keeps the
-          # token out of reach of the DocC plugin and SwiftPM dependencies that run
-          # in the build step below.
+          # Keep credentials out of reach of third-party SwiftPM code and plugins.
           persist-credentials: false
 
       - name: Enable dev tooling
@@ -88,12 +81,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
-          key: spm-docs-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.resolved') }}
-          restore-keys: |
-            spm-docs-${{ env.DEVELOPER_DIR }}-
+          key: spm-docs-deploy-${{ env.DEVELOPER_DIR }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
 
       - name: Build Documentation
         run: |
+          rm -rf ./docs
           swift package --allow-writing-to-directory ./docs \
             generate-documentation \
             --target SwiduxRevenueCatPaywall \
@@ -102,10 +94,53 @@ jobs:
             --disable-indexing \
             --transform-for-static-hosting \
             --hosting-base-path /SwiduxRevenueCatPaywall \
+            --warnings-as-errors \
             --output-path ./docs
+          touch ./docs/.nojekyll
+
+      - name: Archive docs
+        run: COPYFILE_DISABLE=1 tar -czf docs.tar.gz -C docs .
+
+      - name: Upload docs artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: docs
+          path: docs.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # This job runs no package code — it only moves the artifact the build job
+    # already produced onto gh-pages — so it is the only place that holds write access.
+    permissions:
+      contents: write
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download docs artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: docs
+          path: ${{ runner.temp }}/docs-artifact
+
+      - name: Extract docs
+        run: |
+          mkdir docs
+          tar --no-same-owner --no-same-permissions -xzf "${{ runner.temp }}/docs-artifact/docs.tar.gz" -C docs
+          test -f docs/.nojekyll
 
       - name: Deploy to GitHub Pages
         uses: JamesIves/github-pages-deploy-action@fa24774553152dd7873cd16ebd8d959b010c5445 # v4.9.0
         with:
+          token: ${{ github.token }}
           branch: gh-pages
           folder: docs

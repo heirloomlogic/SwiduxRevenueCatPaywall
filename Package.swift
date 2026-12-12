@@ -25,10 +25,10 @@ let package = Package(
     dependencies: [
         // TODO(3.0): switch to `from: "3.0.0"` once Swidux 3.0.0 is tagged.
         .package(url: "https://github.com/HeirloomLogic/Swidux", branch: "main"),
-        // 5.90.1 stopped the SDK from delivering a previous user's CustomerInfo after an identity
-        // change (RevenueCat/purchases-ios#7758). Below it, `logIn` can race a stale anonymous
-        // fetch and report a paying user as free.
-        .package(url: "https://github.com/RevenueCat/purchases-ios-spm", from: "5.90.1"),
+        // 5.109.0 is the 2.0 floor incorporating identity-race (#7758), expired-entitlement
+        // observer (#7820), paywall logout crash (#7836), Customer Center Xcode 27 / iOS 18
+        // crash (#7917), and PaywallView @MainActor isolation (5.108.0) fixes.
+        .package(url: "https://github.com/RevenueCat/purchases-ios-spm", from: "5.109.0"),
     ],
     targets: [
         .target(

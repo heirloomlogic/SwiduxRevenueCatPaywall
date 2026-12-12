@@ -76,7 +76,7 @@ Full DocC reference at https://heirloomlogic.github.io/SwiduxRevenueCatPaywall/d
 - Swift 6.2+ / Xcode 26+
 - macOS 15+ / iOS 18+ / tvOS 18+ / watchOS 11+ / visionOS 2+ / Mac Catalyst 18+ (`SwiduxRevenueCatPaywallUI` omits tvOS)
 - [Swidux](https://github.com/HeirloomLogic/Swidux) 3.0+ (`Swidux`, `SwiduxPaywall`)
-- [RevenueCat](https://github.com/RevenueCat/purchases-ios-spm) 5.90.1+
+- [RevenueCat](https://github.com/RevenueCat/purchases-ios-spm) 5.109.0+
 
 ## License
 

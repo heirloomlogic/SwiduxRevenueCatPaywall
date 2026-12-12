@@ -6,8 +6,9 @@
 import SwiftUI
 
 /// Controls how the bundled paywall is presented.
-public enum RevenueCatPaywallPresentationStyle: Sendable {
-    /// Uses a sheet at regular iOS width, a full-screen cover at compact iOS width, and a sheet on macOS.
+public enum RevenueCatPaywallPresentationStyle: Equatable, Hashable, Sendable {
+    /// Uses a sheet at regular iOS width, a full-screen cover at compact iOS width, and a sheet on
+    /// macOS and other Apple platforms.
     case automatic
     /// Uses a sheet.
     case sheet

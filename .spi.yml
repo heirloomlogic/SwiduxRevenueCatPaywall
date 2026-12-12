@@ -1,7 +1,8 @@
 version: 1
 builder:
   configs:
-    - documentation_targets:
+    - platform: ios
+      documentation_targets:
         - SwiduxRevenueCatPaywall
         - SwiduxRevenueCatPaywallUI
 external_links:

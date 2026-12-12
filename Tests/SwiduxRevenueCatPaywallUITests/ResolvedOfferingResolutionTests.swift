@@ -5,11 +5,11 @@
 
 import Foundation
 import RevenueCat
+import SwiduxRevenueCatPaywall
 import Testing
 
 @testable import SwiduxRevenueCatPaywallUI
 
-/// Sentinel error the fetch-failure case throws so the test asserts on the fallback, not the type.
 private struct SomeTestError: Error {}
 
 private func makeOffering(identifier: String) -> Offering {
@@ -88,5 +88,82 @@ struct ResolvedOfferingResolutionTests {
             Issue.record("Expected .currentOffering, got \(resolution)")
             return
         }
+    }
+
+    @Test("restoreReportedActiveEntitlement honors verification mode and per-entitlement checks")
+    func restoreReportedActiveEntitlementVerification() {
+        func info(
+            collection: VerificationResult,
+            entitlements: [(id: String, active: Bool, verification: VerificationResult)]
+        ) -> CustomerInfo {
+            let now = Date()
+            let mapped = Dictionary(
+                uniqueKeysWithValues: entitlements.map { entry in
+                    (
+                        entry.id,
+                        EntitlementInfo(
+                            identifier: entry.id,
+                            isActive: entry.active,
+                            willRenew: true,
+                            periodType: .normal,
+                            store: .appStore,
+                            productIdentifier: "\(entry.id).product",
+                            isSandbox: true,
+                            ownershipType: .purchased,
+                            verification: entry.verification
+                        )
+                    )
+                }
+            )
+            return CustomerInfo(
+                entitlements: EntitlementInfos(entitlements: mapped, verification: collection),
+                requestDate: now,
+                firstSeen: now,
+                originalAppUserId: "test-user"
+            )
+        }
+
+        #expect(
+            ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(
+                info(collection: .verified, entitlements: [("pro", true, .verified)]),
+                verificationMode: .informational
+            )
+        )
+        #expect(
+            ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(
+                info(collection: .verifiedOnDevice, entitlements: [("pro", true, .verifiedOnDevice)]),
+                verificationMode: .informational
+            )
+        )
+        #expect(
+            !ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(
+                info(collection: .notRequested, entitlements: [("pro", true, .notRequested)]),
+                verificationMode: .informational
+            )
+        )
+        #expect(
+            ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(
+                info(collection: .notRequested, entitlements: [("pro", true, .notRequested)]),
+                verificationMode: .disabled
+            )
+        )
+        #expect(
+            !ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(
+                info(collection: .verified, entitlements: [("pro", true, .failed)]),
+                verificationMode: .informational
+            )
+        )
+        #expect(
+            !ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(
+                info(collection: .failed, entitlements: [("pro", true, .failed)]),
+                verificationMode: .disabled
+            )
+        )
+        #expect(
+            !ResolvedOfferingPaywallView.restoreReportedActiveEntitlement(
+                info(collection: .verified, entitlements: [("pro", false, .verified)]),
+                verificationMode: .informational
+            )
+        )
     }
 }
